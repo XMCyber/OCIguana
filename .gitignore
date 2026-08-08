@@ -1,0 +1,63 @@
+# Internal development docs (not for public repo)
+dev/
+plan.md
+presentation_prompt.md
+
+# Deployment scripts (contain infrastructure-specific references)
+deploy/
+
+# OCIguana local config (may contain OCIDs, passwords, keys)
+.ociguana.json
+
+# Terraform state and working dirs
+**/.terraform/
+**/terraform.tfstate
+**/terraform.tfstate.backup
+**/terraform.tfstate.*.backup
+**/terraform.tfvars
+**/*.auto.tfvars
+**/.terraform.lock.hcl
+**/.terraform.tfstate.lock.info
+**/crash.log
+**/crash.*.log
+**/override.tf
+**/override.tf.json
+**/*_override.tf
+**/*_override.tf.json
+
+# Generated SSH keys
+*.pem
+*.pub
+**/ociguana-bastion.*
+
+# OCI credentials and config
+**/.oci/
+**/oci_api_key*.pem
+**/config.json
+**/attacker-oci-config
+
+# Secrets and flags (in case they leak into the repo)
+**/flag.txt
+**/secret*
+**/*.key
+
+# Workshop state (per-participant terraform state, manifests, config with secrets)
+workshop/state/
+workshop/workshop.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Claude Code local config
+.claude/
+
+# Virtual environments
+env/
+
+# OS junk
+.DS_Store
+Thumbs.db

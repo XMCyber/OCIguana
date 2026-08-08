@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Savanna AI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <h1>Savanna AI</h1>
+        <span class="tagline">Knowledge Assistant &middot; Savanna Wildlife Systems</span>
+      </div>
+      <span class="org">Internal</span>
+    </div>
+  </header>
+  <main>
+    <div id="chat-container">
+      <div id="messages">
+        <div class="message bot">
+          <div class="message-content">
+            <p>Hello! I'm Savanna AI, your internal knowledge assistant. I can help you with:</p>
+            <ul>
+              <li>Searching operational documentation</li>
+              <li>Fetching external resources</li>
+              <li>Facility infrastructure and access questions</li>
+            </ul>
+            <p>How can I help you today?</p>
+          </div>
+        </div>
+      </div>
+      <form id="chat-form">
+        <div class="input-group">
+          <input type="text" id="message-input" placeholder="Ask a question..." autocomplete="off" />
+          <button type="submit">Send</button>
+        </div>
+      </form>
+    </div>
+  </main>
+  <footer>
+    <p>Savanna AI v3.0 &middot; Internal use only</p>
+  </footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>

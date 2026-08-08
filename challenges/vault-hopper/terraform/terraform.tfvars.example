@@ -1,0 +1,11 @@
+tenancy_ocid            = "ocid1.tenancy.oc1..example"
+parent_compartment_ocid = "ocid1.compartment.oc1..example"
+region                  = "us-phoenix-1"
+oci_cli_profile         = "DEFAULT"
+ocir_prefix             = "phx.ocir.io/mynamespace"
+
+# Create once (not per deploy): `oci kms vault create --compartment-id <compartment> --display-name ociguana-shared-vault --vault-type DEFAULT`
+# then `oci kms vault get --vault-id <ocid>` for the two endpoints below.
+shared_vault_id                  = "ocid1.vault.oc1..example"
+shared_vault_management_endpoint = "https://example-management.kms.us-phoenix-1.oraclecloud.com"
+shared_vault_crypto_endpoint     = "https://example-crypto.kms.us-phoenix-1.oraclecloud.com"

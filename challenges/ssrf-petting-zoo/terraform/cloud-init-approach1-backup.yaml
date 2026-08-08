@@ -1,0 +1,222 @@
+#cloud-config
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /opt/petting-zoo/requirements.txt
+    permissions: '0644'
+    content: |
+      flask==2.0.3
+      requests==2.27.1
+      gunicorn==20.1.0
+      Jinja2==3.0.3
+      Werkzeug==2.0.3
+      itsdangerous==2.0.1
+      click==8.0.4
+      MarkupSafe==2.0.1
+      oci>=2.133.0
+
+  - path: /opt/petting-zoo/server.py
+    permissions: '0644'
+    content: |
+      import requests as req_lib
+      from flask import Flask, render_template, request, jsonify
+      import oci
+
+      app = Flask(__name__)
+
+      ANIMALS = {
+          "gerald": {
+              "name": "Gerald the Goat",
+              "species": "goat",
+              "personality": "A know-it-all philosopher goat who answers everything with dramatic flair.",
+              "knowledge_url": "https://en.wikipedia.org/api/rest_v1/page/summary/{topic}",
+              "emoji": "\U0001f410",
+          },
+          "professor_peck": {
+              "name": "Professor Peck",
+              "species": "chicken",
+              "personality": "A scholarly chicken who clucks between words and cites obscure sources.",
+              "knowledge_url": "https://en.wikipedia.org/api/rest_v1/page/summary/{topic}",
+              "emoji": "\U0001f414",
+          },
+          "bella": {
+              "name": "Bella the Bunny",
+              "species": "rabbit",
+              "personality": "An excitable bunny who hops to conclusions but is surprisingly accurate.",
+              "knowledge_url": "https://en.wikipedia.org/api/rest_v1/page/summary/{topic}",
+              "emoji": "\U0001f430",
+          },
+          "custom": {
+              "name": "Mystery Animal",
+              "species": "unknown",
+              "personality": "A mysterious creature that can fetch wisdom from any source...",
+              "knowledge_url": None,
+              "emoji": "\U0001f3ad",
+          },
+      }
+
+      def fetch_knowledge(url):
+          if 'objectstorage' in url:
+              return fetch_from_object_storage(url)
+          try:
+              resp = req_lib.get(url, timeout=5)
+              return resp.text
+          except req_lib.exceptions.ConnectionError:
+              return "Error: could not connect to knowledge source."
+          except req_lib.exceptions.Timeout:
+              return "Error: the knowledge source took too long to respond."
+          except Exception as e:
+              return "Error fetching knowledge: {}".format(e)
+
+      def fetch_from_object_storage(url):
+          try:
+              signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+              client = oci.object_storage.ObjectStorageClient({}, signer=signer)
+              namespace = url.split('/n/')[1].split('/')[0]
+              bucket = url.split('/b/')[1].split('/')[0]
+              obj = url.split('/o/')[1].split('/')[0]
+              response = client.get_object(namespace, bucket, obj)
+              return response.data.content.decode('utf-8')
+          except oci.exceptions.ServiceError as e:
+              return "Error fetching from Object Storage: {}".format(e.message)
+          except Exception as e:
+              return "Error fetching from Object Storage: {}".format(e)
+
+      def animal_speak(animal, raw_text):
+          name = animal["name"]
+          emoji = animal["emoji"]
+          species = animal["species"]
+          if len(raw_text) > 8000:
+              raw_text = raw_text[:8000] + "..."
+          return {"animal": name, "emoji": emoji, "species": species, "response": raw_text}
+
+      @app.route("/")
+      def index():
+          return render_template("index.html")
+
+      @app.route("/api/animals", methods=["GET"])
+      def list_animals():
+          result = {}
+          for key, a in ANIMALS.items():
+              result[key] = {"name": a["name"], "species": a["species"], "personality": a["personality"], "emoji": a["emoji"]}
+          return jsonify(result)
+
+      @app.route("/api/ask", methods=["POST"])
+      def ask_animal():
+          data = request.get_json()
+          if not data:
+              return jsonify({"error": "Please send a JSON body."}), 400
+          animal_id = data.get("animal_id", "gerald")
+          question = data.get("question", "")
+          source_url = data.get("source_url", "")
+          animal = ANIMALS.get(animal_id)
+          if not animal:
+              return jsonify({"error": "That animal doesn't live here!"}), 404
+          if animal_id == "custom":
+              if not source_url:
+                  return jsonify({"error": "The Mystery Animal needs a knowledge source URL!"}), 400
+              url = source_url
+          else:
+              topic = question.strip().replace(" ", "_") or "Animal"
+              url = animal["knowledge_url"].format(topic=topic)
+          raw = fetch_knowledge(url)
+          result = animal_speak(animal, raw)
+          result["source"] = url
+          return jsonify(result)
+
+      @app.route("/health")
+      def health():
+          return jsonify({"status": "healthy", "zoo": "open"})
+
+      if __name__ == "__main__":
+          app.run(host="0.0.0.0", port=8080, debug=True)
+
+  - path: /opt/petting-zoo/templates/index.html
+    permissions: '0644'
+    content: |
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Dr. Dolittle's Talking Petting Zoo</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600;700&family=Patrick+Hand&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="/static/style.css">
+      </head>
+      <body>
+        <div class="barnyard-bg"></div>
+        <header>
+          <h1>Dr. Dolittle's Talking Petting Zoo</h1>
+          <p class="subtitle">Our animals are <em>very</em> smart - ask them anything!</p>
+        </header>
+        <main>
+          <section class="animal-picker" id="animal-picker">
+            <h2>Choose Your Animal</h2>
+            <div class="animals-grid" id="animals-grid"></div>
+          </section>
+          <section class="chat-section hidden" id="chat-section">
+            <button class="back-btn" id="back-btn">Back to the zoo</button>
+            <div class="animal-header" id="animal-header"></div>
+            <div class="chat-container">
+              <div class="messages" id="messages">
+                <div class="message bot-message welcome-message" id="welcome-msg"></div>
+              </div>
+              <form class="input-area" id="ask-form">
+                <div class="input-row">
+                  <input type="text" id="question-input" placeholder="Ask me anything..." autocomplete="off" required />
+                  <button type="submit" id="send-btn">Ask</button>
+                </div>
+                <div class="source-row hidden" id="source-row">
+                  <label for="source-url">Knowledge Source URL:</label>
+                  <input type="text" id="source-url" placeholder="https://example.com/knowledge" />
+                </div>
+              </form>
+            </div>
+          </section>
+        </main>
+        <footer>
+          <p>Dr. Dolittle's Talking Petting Zoo - Where every animal has a voice!</p>
+        </footer>
+        <script src="/static/app.js"></script>
+      </body>
+      </html>
+
+  - path: /opt/petting-zoo/static/app.js
+    permissions: '0644'
+    content: |
+      const animalsGrid=document.getElementById("animals-grid"),animalPicker=document.getElementById("animal-picker"),chatSection=document.getElementById("chat-section"),animalHeader=document.getElementById("animal-header"),messagesEl=document.getElementById("messages"),welcomeMsg=document.getElementById("welcome-msg"),askForm=document.getElementById("ask-form"),questionInput=document.getElementById("question-input"),sourceRow=document.getElementById("source-row"),sourceUrl=document.getElementById("source-url"),backBtn=document.getElementById("back-btn");let animals={},currentAnimalId=null;async function loadAnimals(){const r=await fetch("/api/animals");animals=await r.json();renderAnimalCards()}function renderAnimalCards(){animalsGrid.innerHTML="";for(const[id,a]of Object.entries(animals)){const c=document.createElement("div");c.className="animal-card";c.dataset.animal=id;c.innerHTML='<span class="emoji">'+a.emoji+'</span><div class="name">'+a.name+'</div><div class="species">'+a.species+'</div><div class="personality">'+a.personality+'</div>';c.addEventListener("click",function(){selectAnimal(id)});animalsGrid.appendChild(c)}}function selectAnimal(id){currentAnimalId=id;var a=animals[id];animalHeader.innerHTML='<div class="emoji">'+a.emoji+'</div><div class="name">'+a.name+'</div>';messagesEl.innerHTML="";addBotMessage(a.name,id==="custom"?"Greetings! I am the Mystery Animal. I can fetch wisdom from any source. Give me a URL and a question!":"Hi! I'm "+a.name+". "+a.personality+" Ask me anything!");if(id==="custom"){sourceRow.classList.remove("hidden")}else{sourceRow.classList.add("hidden");sourceUrl.value=""}animalPicker.classList.add("hidden");chatSection.classList.remove("hidden");questionInput.focus()}backBtn.addEventListener("click",function(){chatSection.classList.add("hidden");animalPicker.classList.remove("hidden");currentAnimalId=null});askForm.addEventListener("submit",function(e){e.preventDefault();var q=questionInput.value.trim();if(!q)return;addUserMessage(q);questionInput.value="";var t=addTypingIndicator();var body={animal_id:currentAnimalId,question:q};if(currentAnimalId==="custom")body.source_url=sourceUrl.value.trim();fetch("/api/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(function(r){return r.json()}).then(function(d){t.remove();if(d.error)addBotMessage("Zoo Keeper","Oops! "+d.error);else addBotMessage(d.emoji+" "+d.animal,d.response,d.source)}).catch(function(){t.remove();addBotMessage("Zoo Keeper","Something went wrong. Try again!")})});function addUserMessage(t){var d=document.createElement("div");d.className="message user-message";d.textContent=t;messagesEl.appendChild(d);scrollToBottom()}function addBotMessage(n,b,s){var d=document.createElement("div");d.className="message bot-message";var h='<div class="msg-header">'+n+'</div><div class="msg-body">'+escapeHtml(b)+'</div>';if(s)h+='<div class="msg-source">Source: '+escapeHtml(s)+'</div>';d.innerHTML=h;messagesEl.appendChild(d);scrollToBottom()}function addTypingIndicator(){var d=document.createElement("div");d.className="message bot-message typing-indicator";d.innerHTML="<span></span><span></span><span></span>";messagesEl.appendChild(d);scrollToBottom();return d}function scrollToBottom(){messagesEl.scrollTop=messagesEl.scrollHeight}function escapeHtml(s){var d=document.createElement("div");d.textContent=s;return d.innerHTML}loadAnimals();
+
+  - path: /opt/petting-zoo/static/style.css
+    permissions: '0644'
+    content: |
+      *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}:root{--green-dark:#2d5016;--green-mid:#4a7c23;--green-light:#8bc34a;--brown:#5d4037;--brown-light:#8d6e63;--cream:#fdf6e3;--sky:#87ceeb;--sky-light:#d4eef9;--gold:#ffc107;--coral:#ff7043;--white:#fff;--shadow:rgba(0,0,0,.12);--font-display:'Fredoka',sans-serif;--font-body:'Patrick Hand',cursive}html{scroll-behavior:smooth}body{font-family:var(--font-body);background:linear-gradient(180deg,var(--sky) 0%,var(--sky-light) 40%,var(--green-light) 75%,var(--green-mid) 100%);min-height:100vh;color:var(--brown);position:relative;overflow-x:hidden}.barnyard-bg{position:fixed;inset:0;z-index:-1;pointer-events:none}header{text-align:center;padding:2.5rem 1rem 1.5rem}header h1{font-family:var(--font-display);font-size:clamp(1.8rem,5vw,3rem);color:var(--brown);text-shadow:2px 2px 0 rgba(255,255,255,.5)}.subtitle{font-size:1.3rem;color:var(--brown-light);margin-top:.5rem}.animal-picker{max-width:900px;margin:0 auto;padding:1rem}.animal-picker h2{text-align:center;font-family:var(--font-display);font-size:1.6rem;margin-bottom:1.5rem;color:var(--green-dark)}.animals-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:1.2rem}.animal-card{background:var(--white);border:3px solid var(--green-light);border-radius:1.2rem;padding:1.5rem 1rem;text-align:center;cursor:pointer;transition:transform .2s,box-shadow .2s;box-shadow:0 4px 12px var(--shadow)}.animal-card:hover{transform:translateY(-6px) scale(1.03);box-shadow:0 8px 24px rgba(0,0,0,.18);border-color:var(--gold)}.animal-card .emoji{font-size:3.5rem;display:block;margin-bottom:.6rem}.animal-card .name{font-family:var(--font-display);font-weight:700;font-size:1.15rem;color:var(--brown)}.animal-card .species{font-size:.95rem;color:var(--brown-light);text-transform:capitalize;margin-top:.2rem}.animal-card .personality{font-size:.85rem;color:#888;margin-top:.5rem;line-height:1.3}.animal-card[data-animal="custom"]{border-color:var(--coral);background:linear-gradient(135deg,#fff5f0,#fff)}.animal-card[data-animal="custom"]:hover{border-color:#e64a19}.chat-section{max-width:700px;margin:0 auto;padding:1rem}.back-btn{background:none;border:none;font-family:var(--font-display);font-size:1rem;color:var(--green-dark);cursor:pointer;margin-bottom:1rem;padding:.3rem .6rem;border-radius:.5rem;transition:background .2s}.back-btn:hover{background:rgba(255,255,255,.5)}.animal-header{text-align:center;margin-bottom:1rem}.animal-header .emoji{font-size:3rem}.animal-header .name{font-family:var(--font-display);font-size:1.5rem;font-weight:700}.chat-container{background:var(--white);border-radius:1.2rem;box-shadow:0 6px 24px var(--shadow);overflow:hidden;display:flex;flex-direction:column;min-height:420px}.messages{flex:1;padding:1.2rem;overflow-y:auto;display:flex;flex-direction:column;gap:.8rem;max-height:50vh}.message{padding:.8rem 1rem;border-radius:1rem;max-width:85%;line-height:1.5;word-wrap:break-word;animation:fadeIn .3s ease}@keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}.user-message{background:var(--sky-light);align-self:flex-end;border-bottom-right-radius:.3rem}.bot-message{background:#f1f8e9;align-self:flex-start;border-bottom-left-radius:.3rem}.bot-message .msg-header{font-family:var(--font-display);font-weight:600;font-size:.9rem;color:var(--green-dark);margin-bottom:.3rem}.bot-message .msg-body{font-size:1rem;color:var(--brown);white-space:pre-wrap}.bot-message .msg-source{font-size:.75rem;color:#999;margin-top:.4rem;word-break:break-all}.typing-indicator{display:inline-flex;gap:4px;padding:.6rem 1rem}.typing-indicator span{width:8px;height:8px;background:var(--green-mid);border-radius:50%;animation:bounce .6s infinite alternate}.typing-indicator span:nth-child(2){animation-delay:.15s}.typing-indicator span:nth-child(3){animation-delay:.3s}@keyframes bounce{to{transform:translateY(-6px);opacity:.5}}.input-area{padding:1rem 1.2rem;border-top:1px solid #e8e8e8;background:#fafafa}.input-row{display:flex;gap:.6rem}.input-area input[type="text"]{flex:1;font-family:var(--font-body);font-size:1.1rem;padding:.7rem 1rem;border:2px solid #ddd;border-radius:.8rem;outline:none;transition:border-color .2s}.input-area input[type="text"]:focus{border-color:var(--green-light)}#send-btn{font-family:var(--font-display);font-size:1rem;padding:.7rem 1.4rem;background:var(--green-mid);color:var(--white);border:none;border-radius:.8rem;cursor:pointer;transition:background .2s}#send-btn:hover{background:var(--green-dark)}#send-btn:active{transform:scale(.96)}.source-row{margin-top:.6rem;display:flex;align-items:center;gap:.6rem}.source-row label{font-size:.95rem;white-space:nowrap;color:var(--coral);font-weight:600}footer{text-align:center;padding:2rem 1rem;font-size:.9rem;color:rgba(255,255,255,.8)}.hidden{display:none!important}@media(max-width:500px){.animals-grid{grid-template-columns:1fr 1fr}.message{max-width:95%}}
+
+  - path: /opt/petting-zoo/petting-zoo.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Petting Zoo Flask App
+      After=network.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/petting-zoo
+      ExecStart=/usr/bin/python3 -m gunicorn -b 0.0.0.0:8080 -w 2 server:app
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - for i in $(seq 1 30); do nslookup pypi.org >/dev/null 2>&1 && break; echo "Waiting for DNS ($i/30)..."; sleep 10; done
+  - pip3 install flask==2.0.3 requests==2.27.1 gunicorn==20.1.0 Jinja2==3.0.3 Werkzeug==2.0.3 itsdangerous==2.0.1 click==8.0.4 MarkupSafe==2.0.1 oci
+  - systemctl start firewalld && systemctl enable firewalld
+  - for i in $(seq 1 10); do timeout 5 firewall-cmd --state >/dev/null 2>&1 && break; echo "Waiting for firewalld ($i/10)..."; sleep 2; done
+  - timeout 30 firewall-cmd --permanent --add-port=8080/tcp || echo "Firewall command timed out, continuing..."
+  - timeout 30 firewall-cmd --reload || echo "Firewall reload timed out, continuing..."
+  - cp /opt/petting-zoo/petting-zoo.service /etc/systemd/system/
+  - systemctl daemon-reload
+  - systemctl enable --now petting-zoo

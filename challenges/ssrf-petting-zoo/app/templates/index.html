@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WildQuery</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <h1>WildQuery</h1>
+        <span class="tagline">Data Connectors &middot; Internal Knowledge Retrieval</span>
+      </div>
+      <span class="org">Savanna Corp</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="source-picker" id="animal-picker">
+      <h2>Select a data source</h2>
+      <div class="source-grid" id="animals-grid"></div>
+    </section>
+
+    <section class="chat-section hidden" id="chat-section">
+      <button class="back-btn" id="back-btn">&larr; Back to sources</button>
+
+      <div class="source-header" id="animal-header"></div>
+
+      <div class="chat-container">
+        <div class="messages" id="messages">
+          <div class="message bot-message welcome-message" id="welcome-msg"></div>
+        </div>
+
+        <form class="input-area" id="ask-form">
+          <div class="input-row">
+            <input
+              type="text"
+              id="question-input"
+              placeholder="Enter your query..."
+              autocomplete="off"
+              required
+            />
+            <button type="submit" id="send-btn">Query</button>
+          </div>
+          <div class="source-url-row hidden" id="source-row">
+            <label for="source-url">Endpoint URL</label>
+            <input
+              type="text"
+              id="source-url"
+              placeholder="https://example.com/api/data"
+            />
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>WildQuery &middot; Savanna Corp &middot; Internal Use Only</p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

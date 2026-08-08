@@ -1,0 +1,261 @@
+#cloud-config
+
+write_files:
+  - path: /etc/systemd/system/ociguana-workshop.service
+    content: |
+      [Unit]
+      Description=OCIguana Workshop Server
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=opc
+      WorkingDirectory=/opt/ociguana
+      Environment=WORKSHOP_ADMIN_PASSPHRASE=${admin_passphrase}
+      Environment=WORKSHOP_MAX_PARTICIPANTS=20
+      ExecStart=/usr/bin/python3.9 -m gunicorn -b 0.0.0.0:9000 -w 1 --threads 64 --timeout 0 "workshop.server:create_app()"
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /opt/ociguana/.ociguana.json
+    permissions: "0600"
+    content: |
+      {
+        "tenancy_ocid": "${tenancy_ocid}",
+        "region": "${region}",
+        "workshop_compartment_ocid": "${workshop_compartment_id}",
+        "account_tier": "${account_tier}",
+        "ocir_prefix": "${ocir_prefix}",
+        "ocir_public_prefix": "${ocir_public_prefix}",
+        "shared_vault_id": "${shared_vault_id}",
+        "shared_vault_management_endpoint": "${shared_vault_management_endpoint}",
+        "shared_vault_crypto_endpoint": "${shared_vault_crypto_endpoint}",
+        "use_instance_principal": true
+      }
+
+  - path: /usr/local/bin/ociguana-pull
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      NAMESPACE="${namespace}"
+      BUCKET="${bucket_name}"
+      OBJECT="ociguana-latest.tar.gz"
+      DEST="/opt/ociguana"
+      OCI_CLI="oci --auth instance_principal"
+
+      for i in $(seq 1 12); do
+        if $OCI_CLI os object get \
+          --namespace "$NAMESPACE" \
+          --bucket-name "$BUCKET" \
+          --name "$OBJECT" \
+          --file /tmp/ociguana.tar.gz 2>/dev/null; then
+          break
+        fi
+        echo "Pull attempt $i failed, retrying in 15s..." >&2
+        sleep 15
+      done
+      [[ -f /tmp/ociguana.tar.gz ]] || exit 1
+
+      # Preserve the environment-specific config across code redeploys. It is
+      # written once by cloud-init (with workshop_compartment_ocid etc.) and must
+      # NOT be overwritten by whatever .ociguana.json the code bundle happens to
+      # carry, otherwise the server loses its compartment/tenancy wiring and
+      # challenge deploys break (compartments end up targeting the tenancy root).
+      CFG="$DEST/.ociguana.json"
+      CFG_BAK=""
+      if [[ -f "$CFG" ]]; then
+        CFG_BAK="$(mktemp)"
+        cp "$CFG" "$CFG_BAK"
+      fi
+
+      # Preserve per-participant deploy state (terraform state, manifest,
+      # enrollments) across redeploys too. The code bundle never contains this
+      # directory, but the previous unconditional `rm -rf "$DEST"/*` deleted it
+      # on every single code sync -- silently untracking every already-deployed
+      # challenge from Terraform (the real OCI resources kept running, orphaned)
+      # and corrupting in-flight applies if a sync landed mid-deploy.
+      STATE_DIR="$DEST/workshop/state"
+      STATE_BAK=""
+      if [[ -d "$STATE_DIR" ]]; then
+        STATE_BAK="$(mktemp -d)"
+        cp -a "$STATE_DIR"/. "$STATE_BAK"/
+      fi
+
+      rm -rf "$DEST"/*
+      tar xzf /tmp/ociguana.tar.gz -C "$DEST"
+      rm /tmp/ociguana.tar.gz
+
+      # Restore the preserved config, overwriting any bundled copy.
+      if [[ -n "$CFG_BAK" ]]; then
+        cp "$CFG_BAK" "$CFG"
+        rm -f "$CFG_BAK"
+      fi
+
+      # Restore preserved deploy state on top of whatever the bundle carries.
+      if [[ -n "$STATE_BAK" ]]; then
+        mkdir -p "$STATE_DIR"
+        cp -a "$STATE_BAK"/. "$STATE_DIR"/
+        rm -rf "$STATE_BAK"
+      fi
+      chown -R opc:opc "$DEST"
+
+  - path: /usr/local/bin/ociguana-log
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      NAMESPACE="${namespace}"
+      BUCKET="${bucket_name}"
+      LOG_FILE="/var/log/ociguana-deploy.log"
+
+      if [[ $# -gt 0 ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*" >> "$LOG_FILE"
+      fi
+
+      if command -v oci &>/dev/null && [[ -f "$LOG_FILE" ]]; then
+        oci os object put --auth instance_principal \
+          --namespace "$NAMESPACE" \
+          --bucket-name "$BUCKET" \
+          --name "deploy-status.log" \
+          --file "$LOG_FILE" \
+          --force 2>/dev/null || true
+      fi
+
+  - path: /usr/local/bin/ociguana-redeploy
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # Poll the deploy bucket; when the code bundle changes, pull the new code
+      # and restart the workshop service in place (no infra rebuild). Invoked
+      # as root by ociguana-redeploy.timer roughly every 30s. Pass --seed to
+      # just record the current bundle version without redeploying (used once
+      # at first boot so the watcher doesn't immediately re-pull).
+      set -uo pipefail
+      NAMESPACE="${namespace}"
+      BUCKET="${bucket_name}"
+      OBJECT="ociguana-latest.tar.gz"
+      MARKER_DIR="/var/lib/ociguana"
+      MARKER="$MARKER_DIR/deployed-etag"
+      OCI_CLI="oci --auth instance_principal"
+
+      mkdir -p "$MARKER_DIR"
+
+      # Current version of the bundle in the bucket (etag, falling back to
+      # last-modified / content-md5). Header keys are normalised to lowercase
+      # so parsing is case-insensitive.
+      REMOTE=$($OCI_CLI os object head \
+        --namespace "$NAMESPACE" \
+        --bucket-name "$BUCKET" \
+        --name "$OBJECT" 2>/dev/null \
+        | jq -r 'to_entries | map({key:(.key|ascii_downcase), value}) | from_entries | (.etag // ."last-modified" // ."content-md5" // empty)')
+
+      [[ -z "$REMOTE" ]] && exit 0
+
+      if [[ "$#" -ge 1 && "$1" == "--seed" ]]; then
+        echo "$REMOTE" > "$MARKER"
+        exit 0
+      fi
+
+      LOCAL=""
+      [[ -f "$MARKER" ]] && LOCAL=$(cat "$MARKER")
+      [[ "$REMOTE" == "$LOCAL" ]] && exit 0
+
+      ociguana-log "REDEPLOY new code bundle detected - pulling and restarting"
+      if /usr/local/bin/ociguana-pull; then
+        pip3.9 install --no-cache-dir -r /opt/ociguana/workshop/requirements.txt >/dev/null 2>&1 || true
+        systemctl restart ociguana-workshop
+        sleep 3
+        if systemctl is-active --quiet ociguana-workshop; then
+          echo "$REMOTE" > "$MARKER"
+          ociguana-log "REDEPLOY_OK workshop restarted on new code"
+        else
+          journalctl -u ociguana-workshop --no-pager -n 30 >> /var/log/ociguana-deploy.log
+          ociguana-log "REDEPLOY_FAILED service did not come up after restart"
+        fi
+      else
+        ociguana-log "REDEPLOY_FAILED code pull failed"
+      fi
+
+  - path: /etc/systemd/system/ociguana-redeploy.service
+    content: |
+      [Unit]
+      Description=OCIguana in-place redeploy (pull new code from deploy bucket)
+      After=network-online.target ociguana-workshop.service
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/ociguana-redeploy
+
+  - path: /etc/systemd/system/ociguana-redeploy.timer
+    content: |
+      [Unit]
+      Description=Poll the deploy bucket for new OCIguana code every 30s
+
+      [Timer]
+      OnBootSec=60
+      OnUnitActiveSec=30
+      AccuracySec=5
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - [
+      bash,
+      -c,
+      "echo '=== cloud-init runcmd started ===' > /var/log/ociguana-deploy.log",
+    ]
+  - [mkdir, -p, /opt/ociguana]
+  - [chown, "opc:opc", /opt/ociguana]
+  - [chown, "opc:opc", /opt/ociguana/.ociguana.json]
+  - [dnf, install, -y, python39, python39-pip, git, unzip, jq, openssh-clients]
+  - [
+      bash,
+      -c,
+      "echo '=== packages installed ===' >> /var/log/ociguana-deploy.log",
+    ]
+  - [pip3.9, install, --no-cache-dir, oci-cli, gunicorn]
+  - [
+      bash,
+      -c,
+      "echo '=== oci-cli installed ===' >> /var/log/ociguana-deploy.log",
+    ]
+  # Terraform is required by the deployer to provision challenges. Install the
+  # arch-appropriate release to /usr/local/bin (on PATH for the service).
+  - [
+      bash,
+      -c,
+      "TFVER=1.9.8; A=$(uname -m); case $A in aarch64|arm64) TA=arm64;; *) TA=amd64;; esac; curl -fsSL -o /tmp/tf.zip https://releases.hashicorp.com/terraform/$${TFVER}/terraform_$${TFVER}_linux_$${TA}.zip && unzip -o /tmp/tf.zip -d /usr/local/bin terraform && chmod 755 /usr/local/bin/terraform && rm -f /tmp/tf.zip && ociguana-log \"TERRAFORM_INSTALLED $(/usr/local/bin/terraform version | head -1)\" || ociguana-log 'TERRAFORM_INSTALL_FAILED'",
+    ]
+  - [bash, -c, "ociguana-log 'PACKAGES_DONE'"]
+  - [
+      bash,
+      -c,
+      "/usr/local/bin/ociguana-pull && ociguana-log 'CODE_PULLED' || ociguana-log 'FAILED pull failed'",
+    ]
+  - [
+      bash,
+      -c,
+      "pip3.9 install --no-cache-dir -r /opt/ociguana/workshop/requirements.txt",
+    ]
+  - [bash, -c, "ociguana-log 'DEPS_INSTALLED'"]
+  - [systemctl, stop, firewalld]
+  - [systemctl, disable, firewalld]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, ociguana-workshop]
+  - [systemctl, start, ociguana-workshop]
+  - [
+      bash,
+      -c,
+      "sleep 3 && if systemctl is-active --quiet ociguana-workshop; then ociguana-log 'READY'; else journalctl -u ociguana-workshop --no-pager -n 50 >> /var/log/ociguana-deploy.log && ociguana-log 'FAILED service error'; fi",
+    ]
+  # Record the deployed bundle version, then start the in-place redeploy watcher
+  # so future `deploy.sh --sync` uploads are picked up automatically (~30s).
+  - [bash, -c, "/usr/local/bin/ociguana-redeploy --seed"]
+  - [systemctl, enable, --now, ociguana-redeploy.timer]
+  - [bash, -c, "ociguana-log 'WATCHER_STARTED auto-redeploy timer enabled'"]

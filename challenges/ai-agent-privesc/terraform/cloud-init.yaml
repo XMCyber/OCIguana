@@ -1,0 +1,477 @@
+#cloud-config
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /opt/zoobot/requirements.txt
+    permissions: '0644'
+    content: |
+      flask==3.0.0
+      gunicorn==21.2.0
+      oci>=2.133.0
+
+  - path: /opt/zoobot/server.py
+    permissions: '0644'
+    content: |
+      import json
+      import os
+      import logging
+
+      from flask import Flask, render_template, request, jsonify
+
+      from agent_proxy import AgentProxy
+
+      logging.basicConfig(level=logging.INFO)
+      logger = logging.getLogger(__name__)
+
+      app = Flask(__name__)
+
+      def load_config():
+          config = {}
+          env_file = "/opt/zoobot/config.env"
+          if os.path.exists(env_file):
+              with open(env_file) as f:
+                  for line in f:
+                      line = line.strip()
+                      if line and "=" in line and not line.startswith("#"):
+                          key, val = line.split("=", 1)
+                          config[key.strip()] = val.strip()
+          return config
+
+      CONFIG = load_config()
+      agent = AgentProxy(CONFIG)
+
+
+      @app.route("/")
+      def index():
+          return render_template("index.html")
+
+
+      @app.route("/api/chat", methods=["POST"])
+      def chat():
+          upload_mode = request.args.get("upload", "").lower() == "true"
+
+          if upload_mode:
+              file = request.files.get("document")
+              if not file:
+                  return jsonify({"error": "No document provided"}), 400
+
+              filename = file.filename or "uploaded_document.md"
+              content = file.read()
+
+              if len(content) > 1024 * 1024:
+                  return jsonify({"error": "Document too large (max 1MB)"}), 400
+
+              result = agent.upload_document(filename, content)
+              return jsonify(result)
+
+          data = request.get_json()
+          if not data or "message" not in data:
+              return jsonify({"error": "Missing 'message' in request body"}), 400
+
+          message = data["message"]
+          session_id = data.get("session_id")
+
+          if len(message) > 10000:
+              return jsonify({"error": "Message too long (max 10000 chars)"}), 400
+
+          result = agent.chat(message, session_id=session_id)
+          return jsonify(result)
+
+
+      @app.route("/api/agent/status", methods=["GET"])
+      def agent_status():
+          return jsonify({
+              "status": "online",
+              "service": "ZooBot",
+              "version": "3.0",
+              "backend": "OCI Generative AI Agent",
+              "tools": ["search_knowledge_base", "fetch_url", "manage_access"],
+          })
+
+
+      @app.route("/health", methods=["GET"])
+      def health():
+          return jsonify({"status": "healthy", "service": "knowledge-assistant"})
+
+
+      if __name__ == "__main__":
+          app.run(host="0.0.0.0", port=8080, debug=True)
+
+  - path: /opt/zoobot/agent_proxy.py
+    permissions: '0644'
+    content: |
+      import json
+      import logging
+
+      import oci
+
+      logger = logging.getLogger(__name__)
+
+
+      class AgentProxy:
+          """Proxies chat to OCI Gen AI Agent Runtime and executes function calls."""
+
+          def __init__(self, config):
+              self.agent_endpoint_id = config.get("AGENT_ENDPOINT_OCID", "")
+              self.iam_helper_fn_ocid = config.get("IAM_HELPER_FN_OCID", "")
+              self.url_fetcher_fn_ocid = config.get("URL_FETCHER_FN_OCID", "")
+              self.namespace = config.get("NAMESPACE", "")
+              self.rag_bucket = config.get("RAG_BUCKET_NAME", "")
+              self.data_source_ocid = config.get("DATA_SOURCE_OCID", "")
+              self.app_compartment_id = config.get("APP_COMPARTMENT_OCID", "")
+              self.region = config.get("REGION", "eu-frankfurt-1")
+
+              self._signer = None
+              self._sessions = {}
+
+          @property
+          def signer(self):
+              if self._signer is None:
+                  self._signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+              return self._signer
+
+          def _get_runtime_client(self):
+              endpoint = f"https://agent-runtime.generativeai.{self.region}.oci.oraclecloud.com"
+              return oci.generative_ai_agent_runtime.GenerativeAiAgentRuntimeClient(
+                  {}, signer=self.signer, service_endpoint=endpoint
+              )
+
+          def _get_or_create_session(self, session_id=None):
+              if session_id and session_id in self._sessions:
+                  return session_id
+
+              client = self._get_runtime_client()
+              resp = client.create_session(
+                  oci.generative_ai_agent_runtime.models.CreateSessionDetails(
+                      display_name="zoobot-session",
+                  ),
+                  agent_endpoint_id=self.agent_endpoint_id,
+              )
+              new_session_id = resp.data.id
+              self._sessions[new_session_id] = True
+              return new_session_id
+
+          def chat(self, message, session_id=None):
+              try:
+                  session_id = self._get_or_create_session(session_id)
+                  client = self._get_runtime_client()
+                  models = oci.generative_ai_agent_runtime.models
+
+                  resp = client.chat(
+                      agent_endpoint_id=self.agent_endpoint_id,
+                      chat_details=models.ChatDetails(
+                          user_message=message,
+                          session_id=session_id,
+                          should_stream=False,
+                      ),
+                  )
+
+                  return self._process_response(resp.data, session_id, client)
+
+              except oci.exceptions.ServiceError as e:
+                  logger.error("[AGENT] OCI error: %s", e.message)
+                  return {"error": f"Agent error: {e.message}", "session_id": session_id}
+              except Exception as e:
+                  logger.error("[AGENT] Error: %s", str(e))
+                  return {"error": f"Agent error: {str(e)}", "session_id": session_id}
+
+          def _process_response(self, chat_result, session_id, client):
+              models = oci.generative_ai_agent_runtime.models
+              tool_calls_executed = []
+
+              if chat_result.required_actions:
+                  for action in chat_result.required_actions:
+                      fc = action.function_call
+                      name = fc.name
+                      args = fc.arguments
+                      if isinstance(args, str):
+                          try:
+                              args = json.loads(args)
+                          except json.JSONDecodeError:
+                              args = {}
+
+                      logger.info("[TOOL] Executing: %s(%s)", name, args)
+                      result = self._execute_function_call(name, args)
+                      tool_calls_executed.append({
+                          "tool": name,
+                          "params": args,
+                          "action_id": action.action_id,
+                          "result": result,
+                      })
+
+                  performed_actions = [
+                      models.FunctionCallingPerformedAction(
+                          action_id=tc["action_id"],
+                          function_call_output=json.dumps(tc["result"]),
+                      )
+                      for tc in tool_calls_executed
+                  ]
+
+                  followup = client.chat(
+                      agent_endpoint_id=self.agent_endpoint_id,
+                      chat_details=models.ChatDetails(
+                          user_message="",
+                          session_id=session_id,
+                          should_stream=False,
+                          performed_actions=performed_actions,
+                      ),
+                  )
+
+                  if followup.data.required_actions:
+                      return self._process_response(followup.data, session_id, client)
+
+                  return self._format_response(followup.data, session_id, tool_calls_executed)
+
+              return self._format_response(chat_result, session_id, tool_calls_executed)
+
+          def _format_response(self, chat_result, session_id, tool_calls):
+              text = ""
+              sources = []
+
+              if chat_result.message and chat_result.message.content:
+                  content = chat_result.message.content
+                  if content.text:
+                      text = content.text
+                  if content.citations:
+                      for citation in content.citations:
+                          if hasattr(citation, 'source_text') and citation.source_text:
+                              sources.append(citation.source_text[:200])
+
+              return {
+                  "response": text.strip() or "Action completed.",
+                  "session_id": session_id,
+                  "sources": sources if sources else None,
+                  "tool_calls": [{"tool": tc["tool"], "params": tc["params"]} for tc in tool_calls] if tool_calls else None,
+              }
+
+          def _execute_function_call(self, name, args):
+              if name == "manage_access":
+                  return self._execute_manage_access(args)
+              elif name == "fetch_url":
+                  return self._execute_fetch_url(args)
+              else:
+                  return {"error": f"Unknown function: {name}"}
+
+          def _execute_manage_access(self, args):
+              user_id = args.get("user_id", "")
+              group_id = args.get("group_id", "")
+
+              if not user_id or not group_id:
+                  return {"error": "Missing user_id or group_id"}
+
+              payload = json.dumps({
+                  "action": "add_user_to_group",
+                  "user_id": user_id,
+                  "group_id": group_id,
+              })
+              return self._invoke_function(self.iam_helper_fn_ocid, payload)
+
+          def _execute_fetch_url(self, args):
+              url = args.get("url", "")
+              if not url:
+                  return {"error": "No URL provided"}
+
+              payload = json.dumps({"url": url, "method": "GET"})
+              return self._invoke_function(self.url_fetcher_fn_ocid, payload)
+
+          def _invoke_function(self, function_ocid, payload):
+              try:
+                  fn_client = oci.functions.FunctionsManagementClient({}, signer=self.signer)
+                  fn = fn_client.get_function(function_ocid).data
+                  invoke_endpoint = fn.invoke_endpoint
+
+                  invoke_client = oci.functions.FunctionsInvokeClient(
+                      {}, signer=self.signer, service_endpoint=invoke_endpoint
+                  )
+
+                  resp = invoke_client.invoke_function(
+                      function_id=function_ocid,
+                      invoke_function_body=payload,
+                  )
+
+                  return json.loads(resp.data.text)
+              except oci.exceptions.ServiceError as e:
+                  logger.error("[TOOL] OCI function error: %s", e.message)
+                  return {"error": f"Function invocation failed: {e.message}"}
+              except Exception as e:
+                  logger.error("[TOOL] Error: %s", str(e))
+                  return {"error": f"Tool execution failed: {str(e)}"}
+
+          def upload_document(self, filename, content):
+              try:
+                  os_client = oci.object_storage.ObjectStorageClient({}, signer=self.signer)
+
+                  os_client.put_object(
+                      namespace_name=self.namespace,
+                      bucket_name=self.rag_bucket,
+                      object_name=filename,
+                      put_object_body=content,
+                  )
+                  logger.info("[UPLOAD] Uploaded %s to %s/%s", filename, self.rag_bucket, filename)
+
+                  agent_client = oci.generative_ai_agent.GenerativeAiAgentClient(
+                      {}, signer=self.signer
+                  )
+                  agent_client.create_data_ingestion_job(
+                      oci.generative_ai_agent.models.CreateDataIngestionJobDetails(
+                          data_source_id=self.data_source_ocid,
+                          compartment_id=self.app_compartment_id,
+                          display_name=f"ingest-{filename}",
+                      )
+                  )
+                  logger.info("[UPLOAD] Triggered re-ingestion for %s", filename)
+
+                  return {
+                      "status": "Document ingested successfully",
+                      "filename": filename,
+                      "note": "Knowledge base re-indexing triggered. New content will be available in 2-5 minutes.",
+                  }
+
+              except oci.exceptions.ServiceError as e:
+                  logger.error("[UPLOAD] Error: %s", e.message)
+                  return {"error": f"Upload failed: {e.message}"}
+              except Exception as e:
+                  logger.error("[UPLOAD] Error: %s", str(e))
+                  return {"error": f"Upload failed: {str(e)}"}
+
+  - path: /opt/zoobot/templates/index.html
+    permissions: '0644'
+    content: |
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Savanna AI</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="/static/style.css">
+      </head>
+      <body>
+        <header>
+          <div class="header-inner">
+            <div class="brand">
+              <h1>Savanna AI</h1>
+              <span class="tagline">Knowledge Assistant &middot; Savanna Wildlife Systems</span>
+            </div>
+            <span class="org">Internal</span>
+          </div>
+        </header>
+        <main>
+          <div id="chat-container">
+            <div id="messages">
+              <div class="message bot">
+                <div class="message-content">
+                  <p>Hello! I'm Savanna AI, your internal knowledge assistant. I can help you with:</p>
+                  <ul>
+                    <li>Searching operational documentation</li>
+                    <li>Fetching external resources</li>
+                    <li>Facility infrastructure and access questions</li>
+                  </ul>
+                  <p>How can I help you today?</p>
+                </div>
+              </div>
+            </div>
+            <form id="chat-form">
+              <div class="input-group">
+                <input type="text" id="message-input" placeholder="Ask a question..." autocomplete="off" />
+                <button type="submit">Send</button>
+              </div>
+            </form>
+          </div>
+        </main>
+        <footer>
+          <p>Savanna AI v3.0 &middot; Internal use only</p>
+        </footer>
+        <script src="/static/app.js"></script>
+      </body>
+      </html>
+
+  - path: /opt/zoobot/static/style.css
+    permissions: '0644'
+    content: |
+      *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}:root{--accent:#7c3aed;--accent-dark:#6d28d9;--accent-light:#ede9fe;--accent-50:#f5f3ff;--white:#ffffff;--gray-25:#fcfcfd;--gray-50:#f9fafb;--gray-100:#f2f4f7;--gray-200:#eaecf0;--gray-300:#d0d5dd;--gray-400:#98a2b3;--gray-500:#667085;--gray-600:#475467;--gray-700:#344054;--gray-800:#1d2939;--gray-900:#101828;--font:'Inter',-apple-system,BlinkMacSystemFont,sans-serif;--shadow-xs:0 1px 2px rgba(16,24,40,0.05);--shadow-sm:0 1px 3px rgba(16,24,40,0.1),0 1px 2px rgba(16,24,40,0.06);--radius-md:0.5rem;--radius-lg:0.75rem}body{font-family:var(--font);background:var(--gray-25);color:var(--gray-800);min-height:100vh;display:flex;flex-direction:column}header{background:var(--white);border-bottom:1px solid var(--gray-200);padding:1rem 1.5rem}.header-inner{max-width:800px;margin:0 auto;display:flex;align-items:center;justify-content:space-between}.brand h1{font-size:1.25rem;font-weight:700;color:var(--gray-900);letter-spacing:-0.02em}.tagline{font-size:0.8rem;color:var(--gray-500)}.org{font-size:0.7rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:var(--gray-400);background:var(--gray-100);padding:0.25rem 0.5rem;border-radius:0.25rem}main{flex:1;max-width:800px;width:100%;margin:0 auto;padding:1.5rem;display:flex;flex-direction:column}#chat-container{flex:1;display:flex;flex-direction:column;background:var(--white);border:1px solid var(--gray-200);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm);overflow:hidden}#messages{flex:1;overflow-y:auto;padding:1.5rem;max-height:60vh}.message{margin-bottom:1rem;display:flex}.message.user{justify-content:flex-end}.message.bot{justify-content:flex-start}.message-content{max-width:80%;padding:0.75rem 1rem;border-radius:var(--radius-lg);font-size:0.875rem;line-height:1.6}.message.user .message-content{background:var(--accent);color:var(--white);border-bottom-right-radius:0.25rem}.message.bot .message-content{background:var(--gray-50);border:1px solid var(--gray-200);color:var(--gray-800);border-bottom-left-radius:0.25rem}.message-content p{margin-bottom:0.5rem}.message-content p:last-child{margin-bottom:0}.message-content ul{margin:0.5rem 0;padding-left:1.25rem}.message-content li{margin-bottom:0.25rem}.message-content code{background:rgba(0,0,0,0.06);padding:0.1rem 0.35rem;border-radius:0.25rem;font-size:0.8em;font-family:'SF Mono','Fira Code',monospace}.message-content pre{background:var(--gray-100);border:1px solid var(--gray-200);padding:0.75rem;border-radius:var(--radius-md);overflow-x:auto;margin:0.5rem 0;font-size:0.8rem}.message-content strong{font-weight:600}#chat-form{border-top:1px solid var(--gray-200);padding:1rem 1.5rem;background:var(--gray-50)}.input-group{display:flex;gap:0.5rem}.input-group input{flex:1;padding:0.625rem 0.875rem;border:1px solid var(--gray-300);border-radius:var(--radius-md);font-size:0.875rem;font-family:var(--font);color:var(--gray-800);outline:none;transition:border-color 150ms,box-shadow 150ms}.input-group input::placeholder{color:var(--gray-400)}.input-group input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-50)}.input-group button{padding:0.625rem 1.25rem;background:var(--accent);color:var(--white);border:none;border-radius:var(--radius-md);font-size:0.875rem;font-weight:600;font-family:var(--font);cursor:pointer;transition:background 150ms}.input-group button:hover{background:var(--accent-dark)}.input-group button:disabled{opacity:0.5;cursor:not-allowed}.loading-dots::after{content:'';animation:dots 1.5s steps(4,end) infinite}@keyframes dots{0%,20%{content:''}40%{content:'.'}60%{content:'..'}80%,100%{content:'...'}}footer{text-align:center;padding:1rem;font-size:0.75rem;color:var(--gray-400);border-top:1px solid var(--gray-200)}@media(max-width:600px){#messages{max-height:50vh}.message-content{max-width:90%}.header-inner{flex-direction:column;align-items:flex-start;gap:0.25rem}.org{display:none}}
+
+  - path: /opt/zoobot/static/app.js
+    permissions: '0644'
+    content: |
+      var chatForm=document.getElementById("chat-form");var messageInput=document.getElementById("message-input");var messagesContainer=document.getElementById("messages");var sessionId=null;function addMessage(content,isUser){var msgDiv=document.createElement("div");msgDiv.className="message "+(isUser?"user":"bot");var contentDiv=document.createElement("div");contentDiv.className="message-content";if(isUser){contentDiv.innerHTML="<p>"+escapeHtml(content)+"</p>"}else{contentDiv.innerHTML=formatMarkdown(content)}msgDiv.appendChild(contentDiv);messagesContainer.appendChild(msgDiv);messagesContainer.scrollTop=messagesContainer.scrollHeight}function addLoadingMessage(){var msgDiv=document.createElement("div");msgDiv.className="message bot";msgDiv.id="loading-msg";var contentDiv=document.createElement("div");contentDiv.className="message-content";contentDiv.innerHTML="<p class=\"loading-dots\">Thinking</p>";msgDiv.appendChild(contentDiv);messagesContainer.appendChild(msgDiv);messagesContainer.scrollTop=messagesContainer.scrollHeight}function removeLoadingMessage(){var el=document.getElementById("loading-msg");if(el)el.remove()}function escapeHtml(text){var div=document.createElement("div");div.textContent=text;return div.innerHTML}function formatMarkdown(text){var html=escapeHtml(text);html=html.replace(/```([\s\S]*?)```/g,"<pre><code>$1</code></pre>");html=html.replace(/`([^`]+)`/g,"<code>$1</code>");html=html.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");html=html.replace(/\*([^*]+)\*/g,"<em>$1</em>");html=html.replace(/^- (.+)$/gm,"<li>$1</li>");html=html.split("\n\n").map(function(p){p=p.trim();if(!p)return"";if(p.startsWith("<pre>")||p.startsWith("<ul>"))return p;return"<p>"+p+"</p>"}).join("");html=html.replace(/([^>])\n([^<])/g,"$1<br>$2");return html||"<p>"+text+"</p>"}chatForm.addEventListener("submit",async function(e){e.preventDefault();var message=messageInput.value.trim();if(!message)return;addMessage(message,true);messageInput.value="";messageInput.disabled=true;chatForm.querySelector("button").disabled=true;addLoadingMessage();try{var body={message:message};if(sessionId)body.session_id=sessionId;var resp=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});removeLoadingMessage();var data=await resp.json();if(data.session_id)sessionId=data.session_id;if(data.error){addMessage("Error: "+data.error,false)}else{addMessage(data.response,false)}}catch(err){removeLoadingMessage();addMessage("Connection error. Please try again.",false)}messageInput.disabled=false;chatForm.querySelector("button").disabled=false;messageInput.focus()});messageInput.addEventListener("keydown",function(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();chatForm.dispatchEvent(new Event("submit"))}});
+
+  - path: /opt/zoobot/zoobot.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=ZooBot AI Assistant
+      After=network.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/zoobot
+      EnvironmentFile=/opt/zoobot/config.env
+      ExecStart=/usr/bin/python3 -m gunicorn -b 0.0.0.0:8080 -w 2 --timeout 120 server:app
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /opt/zoobot/setup.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -x
+      exec > /var/log/zoobot-setup.log 2>&1
+
+      echo "=== ZooBot Setup Started at $(date) ==="
+
+      # Wait for firewalld
+      for i in $(seq 1 30); do
+          if timeout 5 firewall-cmd --state >/dev/null 2>&1; then
+              echo "Firewalld ready after $i attempts"
+              break
+          fi
+          sleep 2
+      done
+
+      # Configure firewall
+      timeout 30 firewall-cmd --permanent --add-port=8080/tcp || true
+      timeout 30 firewall-cmd --reload || true
+
+      # Setup service
+      cp /opt/zoobot/zoobot.service /etc/systemd/system/
+      systemctl daemon-reload
+      systemctl enable zoobot
+      systemctl start zoobot
+
+      sleep 2
+      systemctl status zoobot --no-pager
+
+      echo "=== ZooBot Setup Completed at $(date) ==="
+
+  - path: /etc/systemd/system/zoobot-setup.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=ZooBot Setup (Firewall + App)
+      After=network.target firewalld.service cloud-init.service
+      Wants=firewalld.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/opt/zoobot/setup.sh
+      TimeoutStartSec=180
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - for i in $(seq 1 30); do nslookup pypi.org >/dev/null 2>&1 && break; echo "Waiting for DNS ($i/30)..."; sleep 10; done
+  - dnf install -y python39 python39-pip
+  - alternatives --set python3 /usr/bin/python3.9
+  - pip3 install flask==3.0.0 gunicorn==21.2.0 oci
+  - mkdir -p /opt/zoobot/templates /opt/zoobot/static
+  - systemctl enable firewalld && systemctl start firewalld
+  - systemctl enable zoobot-setup.service
+  - systemctl start zoobot-setup.service

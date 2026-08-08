@@ -1,0 +1,407 @@
+#cloud-config
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /opt/petchip/requirements.txt
+    permissions: '0644'
+    content: |
+      flask==2.0.3
+      requests==2.27.1
+      gunicorn==20.1.0
+      Jinja2==3.0.3
+      Werkzeug==2.0.3
+      itsdangerous==2.0.1
+      click==8.0.4
+      MarkupSafe==2.0.1
+      oci>=2.133.0
+
+  - path: /opt/petchip/server.py
+    permissions: '0644'
+    content: |
+      import json
+      import requests as req_lib
+      from flask import Flask, render_template, request, jsonify
+      import oci
+
+      app = Flask(__name__)
+
+      # Fallback pet data (used if buckets are unreachable)
+      FALLBACK_PETS = {
+          "MC-001": {"name": "Biscuit", "species": "Dog", "breed": "Golden Retriever", "owner": "Alice Chen", "status": "active"},
+          "MC-002": {"name": "Whiskers", "species": "Cat", "breed": "Maine Coon", "owner": "Bob Martinez", "status": "active"},
+          "MC-003": {"name": "Thunder", "species": "Horse", "breed": "Thoroughbred", "owner": "Carol Davis", "status": "active"},
+          "MC-004": {"name": "Patches", "species": "Rabbit", "breed": "Holland Lop", "owner": "Dave Wilson", "status": "lost"},
+          "MC-005": {"name": "Scales", "species": "Lizard", "breed": "Bearded Dragon", "owner": "Eve Thompson", "status": "active"},
+      }
+
+      # Cache for pet data to avoid hitting buckets on every request
+      _pets_cache = None
+      _pets_cache_time = 0
+      _pets_cache_ttl = 60  # seconds
+
+      IMDS_BASE = "http://169.254.169.254"
+
+      def get_instance_principal_signer():
+          return oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+
+      def get_instance_metadata():
+          try:
+              headers = {"Authorization": "Bearer Oracle"}
+              resp = req_lib.get(IMDS_BASE + "/opc/v2/instance/", headers=headers, timeout=2)
+              return resp.json()
+          except Exception as e:
+              return {"error": str(e)}
+
+      def load_pets_from_bucket():
+          """
+          Load pet data from Object Storage with fallback logic:
+          1. Try prod-secrets/pets.json (if instance is in prod dynamic group)
+          2. Fall back to dev-data/pets.json (if instance is in dev dynamic group)
+          3. Fall back to FALLBACK_PETS if both fail
+
+          Results are cached for 60 seconds to avoid excessive API calls.
+          """
+          global _pets_cache, _pets_cache_time
+
+          # Return cached data if still fresh
+          import time
+          if _pets_cache is not None and (time.time() - _pets_cache_time) < _pets_cache_ttl:
+              return _pets_cache
+
+          try:
+              metadata = get_instance_metadata()
+              if "error" in metadata:
+                  print("[PETS] IMDS error: {}, using fallback".format(metadata["error"]))
+                  _pets_cache = FALLBACK_PETS
+                  _pets_cache_time = time.time()
+                  return _pets_cache
+
+              # Get Object Storage namespace
+              try:
+                  signer = get_instance_principal_signer()
+                  client = oci.object_storage.ObjectStorageClient({}, signer=signer)
+                  namespace = client.get_namespace().data
+              except Exception as e:
+                  print("[PETS] Could not determine namespace: {}, using fallback".format(e))
+                  _pets_cache = FALLBACK_PETS
+                  _pets_cache_time = time.time()
+                  return _pets_cache
+
+              # Try prod bucket first, then dev bucket
+              buckets_to_try = [
+                  ("ociguana-tag-privesc-prod-secrets", "PROD"),
+                  ("ociguana-tag-privesc-dev-data", "DEV"),
+              ]
+
+              for bucket_name, env in buckets_to_try:
+                  try:
+                      response = client.get_object(namespace, bucket_name, "pets.json")
+                      content = response.data.content.decode("utf-8")
+                      pets = json.loads(content)
+                      print("[PETS] Loaded {} pets from {} bucket".format(len(pets), env))
+                      _pets_cache = pets
+                      _pets_cache_time = time.time()
+                      return pets
+                  except oci.exceptions.ServiceError as e:
+                      if e.status == 404:
+                          print("[PETS] pets.json not found in {} bucket".format(env))
+                      elif e.status == 401 or e.status == 403:
+                          print("[PETS] Access denied to {} bucket (not in {} dynamic group)".format(env, env.lower()))
+                      else:
+                          print("[PETS] Error reading {} bucket: {}".format(env, e.message))
+                      continue
+                  except Exception as e:
+                      print("[PETS] Unexpected error reading {} bucket: {}".format(env, e))
+                      continue
+
+              # If both buckets failed, use fallback
+              print("[PETS] All buckets failed, using fallback data")
+              _pets_cache = FALLBACK_PETS
+              _pets_cache_time = time.time()
+              return _pets_cache
+
+          except Exception as e:
+              print("[PETS] Critical error in load_pets_from_bucket: {}, using fallback".format(e))
+              _pets_cache = FALLBACK_PETS
+              _pets_cache_time = time.time()
+              return _pets_cache
+
+      @app.route("/")
+      def index():
+          return render_template("index.html")
+
+      @app.route("/api/lookup", methods=["POST"])
+      def lookup():
+          data = request.get_json()
+          chip_id = data.get("chip_id", "").strip().upper()
+          if not chip_id:
+              return jsonify({"error": "Please provide a microchip ID"}), 400
+
+          pets = load_pets_from_bucket()
+          pet = pets.get(chip_id)
+          if not pet:
+              return jsonify({"error": "No record found for microchip " + chip_id}), 404
+          return jsonify({"chip_id": chip_id, **pet})
+
+      @app.route("/api/chips", methods=["GET"])
+      def list_chips():
+          pets = load_pets_from_bucket()
+          result = []
+          for chip_id, pet in pets.items():
+              result.append({"chip_id": chip_id, "name": pet["name"], "species": pet["species"], "status": pet["status"]})
+          return jsonify(result)
+
+      @app.route("/api/debug/instance", methods=["GET"])
+      def debug_instance():
+          metadata = get_instance_metadata()
+          return jsonify(metadata)
+
+      @app.route("/api/debug/tags", methods=["GET"])
+      def debug_tags():
+          try:
+              metadata = get_instance_metadata()
+              instance_id = metadata.get("id")
+              if not instance_id:
+                  return jsonify({"error": "Could not determine instance OCID"}), 500
+              signer = get_instance_principal_signer()
+              compute = oci.core.ComputeClient({}, signer=signer)
+              instance = compute.get_instance(instance_id).data
+              return jsonify({
+                  "instance_id": instance_id,
+                  "display_name": instance.display_name,
+                  "defined_tags": instance.defined_tags,
+                  "freeform_tags": instance.freeform_tags,
+                  "lifecycle_state": instance.lifecycle_state,
+              })
+          except Exception as e:
+              return jsonify({"error": str(e)}), 500
+
+      @app.route("/api/debug/update-tag", methods=["POST"])
+      def debug_update_tag():
+          data = request.get_json()
+          namespace = data.get("namespace", "")
+          key = data.get("key", "")
+          value = data.get("value", "")
+          if not all([namespace, key, value]):
+              return jsonify({"error": "Provide namespace, key, and value"}), 400
+          try:
+              metadata = get_instance_metadata()
+              instance_id = metadata.get("id")
+              if not instance_id:
+                  return jsonify({"error": "Could not determine instance OCID"}), 500
+              signer = get_instance_principal_signer()
+              compute = oci.core.ComputeClient({}, signer=signer)
+              instance = compute.get_instance(instance_id).data
+              current_tags = dict(instance.defined_tags) if instance.defined_tags else {}
+              if namespace not in current_tags:
+                  current_tags[namespace] = {}
+              current_tags[namespace][key] = value
+              compute.update_instance(
+                  instance_id,
+                  oci.core.models.UpdateInstanceDetails(defined_tags=current_tags),
+              )
+              return jsonify({
+                  "status": "success",
+                  "message": "Tag {}.{} updated to '{}'".format(namespace, key, value),
+                  "defined_tags": current_tags,
+              })
+          except oci.exceptions.ServiceError as e:
+              return jsonify({"error": e.message}), e.status
+          except Exception as e:
+              return jsonify({"error": str(e)}), 500
+
+      @app.route("/api/debug/read-bucket", methods=["POST"])
+      def debug_read_bucket():
+          data = request.get_json()
+          namespace = data.get("namespace", "")
+          bucket = data.get("bucket", "")
+          obj = data.get("object", "")
+          if not all([namespace, bucket, obj]):
+              return jsonify({"error": "Provide namespace, bucket, and object"}), 400
+          try:
+              signer = get_instance_principal_signer()
+              client = oci.object_storage.ObjectStorageClient({}, signer=signer)
+              response = client.get_object(namespace, bucket, obj)
+              content = response.data.content.decode("utf-8")
+              return jsonify({"bucket": bucket, "object": obj, "content": content})
+          except oci.exceptions.ServiceError as e:
+              return jsonify({"error": e.message, "status": e.status}), e.status
+          except Exception as e:
+              return jsonify({"error": str(e)}), 500
+
+      @app.route("/api/debug/reload-pets", methods=["POST"])
+      def debug_reload_pets():
+          """Force reload pet data from buckets by clearing the cache."""
+          global _pets_cache, _pets_cache_time
+          _pets_cache = None
+          _pets_cache_time = 0
+          pets = load_pets_from_bucket()
+          return jsonify({
+              "status": "success",
+              "message": "Pet data reloaded",
+              "count": len(pets),
+              "source": "prod" if len(pets) > 5 else ("dev" if len(pets) == 5 else "fallback")
+          })
+
+      @app.route("/health")
+      def health():
+          return jsonify({"status": "healthy", "service": "microchip-registry"})
+
+      if __name__ == "__main__":
+          app.run(host="0.0.0.0", port=8080, debug=True)
+
+  - path: /opt/petchip/templates/index.html
+    permissions: '0644'
+    content: |
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Habitat Registry</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="/static/style.css">
+      </head>
+      <body>
+        <header>
+          <div class="header-inner">
+            <div class="brand">
+              <h1>Habitat Registry</h1>
+              <span class="tagline">Asset Tracking & Classification</span>
+            </div>
+            <span class="org">Savanna Corp</span>
+          </div>
+        </header>
+        <main>
+          <section class="lookup-section">
+            <form id="lookup-form">
+              <div class="input-group">
+                <input type="text" id="chip-input" placeholder="Search by chip ID (e.g. MC-001)" autocomplete="off" />
+                <button type="submit">Look up</button>
+              </div>
+            </form>
+            <div id="result" class="result hidden"></div>
+          </section>
+          <section class="registry">
+            <h2>Registered Chips</h2>
+            <div id="chip-list" class="asset-grid"></div>
+          </section>
+        </main>
+        <footer>
+          <p>Habitat Registry &middot; Savanna Corp &middot; Internal Use Only</p>
+        </footer>
+        <script src="/static/app.js"></script>
+      </body>
+      </html>
+
+  - path: /opt/petchip/static/app.js
+    permissions: '0644'
+    content: |
+      const lookupForm=document.getElementById("lookup-form"),chipInput=document.getElementById("chip-input"),resultEl=document.getElementById("result"),chipList=document.getElementById("chip-list");async function loadChips(){const resp=await fetch("/api/chips");const chips=await resp.json();chipList.innerHTML="";chips.forEach(function(c){const card=document.createElement("div");card.className="asset-tile"+(c.status==="lost"?" quarantine":"");card.innerHTML='<div class="tile-id">'+c.chip_id+'</div><div class="tile-name">'+c.name+'</div><div class="tile-species">'+c.species+'</div><div class="tile-status"><span class="status-badge '+c.status+'">'+c.status+'</span></div>';card.addEventListener("click",function(){chipInput.value=c.chip_id;lookupForm.dispatchEvent(new Event("submit"))});chipList.appendChild(card)})}lookupForm.addEventListener("submit",async function(e){e.preventDefault();const chipId=chipInput.value.trim();if(!chipId)return;resultEl.classList.remove("hidden");resultEl.innerHTML='<div class="loading-msg">Searching...</div>';try{const resp=await fetch("/api/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chip_id:chipId})});const data=await resp.json();if(data.error){resultEl.innerHTML='<div class="error-msg">'+data.error+'</div>'}else{resultEl.innerHTML='<div class="asset-card"><div class="asset-card-header">'+data.name+'</div><table class="asset-details"><tr><td>Chip ID</td><td>'+data.chip_id+'</td></tr><tr><td>Species</td><td>'+data.species+'</td></tr><tr><td>Breed</td><td>'+data.breed+'</td></tr><tr><td>Owner</td><td>'+data.owner+'</td></tr><tr><td>Status</td><td><span class="status-badge '+data.status+'">'+data.status+'</span></td></tr></table></div>'}}catch(err){resultEl.innerHTML='<div class="error-msg">Connection error</div>'}});loadChips();
+
+  - path: /opt/petchip/static/style.css
+    permissions: '0644'
+    content: |
+      *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}:root{--accent:#2563eb;--accent-dark:#1d4ed8;--accent-light:#dbeafe;--accent-50:#eff6ff;--white:#ffffff;--gray-25:#fcfcfd;--gray-50:#f9fafb;--gray-100:#f2f4f7;--gray-200:#eaecf0;--gray-300:#d0d5dd;--gray-400:#98a2b3;--gray-500:#667085;--gray-600:#475467;--gray-700:#344054;--gray-800:#1d2939;--gray-900:#101828;--success:#12b76a;--success-light:#ecfdf3;--error:#f04438;--error-light:#fef3f2;--font:'Inter',-apple-system,BlinkMacSystemFont,sans-serif;--shadow-xs:0 1px 2px rgba(16,24,40,0.05);--shadow-sm:0 1px 3px rgba(16,24,40,0.1),0 1px 2px rgba(16,24,40,0.06);--shadow-md:0 4px 8px -2px rgba(16,24,40,0.1),0 2px 4px -2px rgba(16,24,40,0.06);--radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.75rem}body{font-family:var(--font);background:var(--gray-25);color:var(--gray-800);min-height:100vh;display:flex;flex-direction:column}header{background:var(--white);border-bottom:1px solid var(--gray-200);padding:1rem 1.5rem}.header-inner{max-width:960px;margin:0 auto;display:flex;align-items:center;justify-content:space-between}.brand h1{font-size:1.25rem;font-weight:700;color:var(--gray-900);letter-spacing:-0.02em}.tagline{font-size:0.8rem;color:var(--gray-500);font-weight:400}.org{font-size:0.8rem;color:var(--gray-400);font-weight:500}main{max-width:960px;width:100%;margin:0 auto;padding:2rem 1.5rem;flex:1}.lookup-section{margin-bottom:2.5rem}.input-group{display:flex;gap:0.5rem;max-width:560px}.input-group input{flex:1;padding:0.625rem 0.875rem;border:1px solid var(--gray-300);border-radius:var(--radius-md);font-size:0.875rem;font-family:var(--font);color:var(--gray-800);outline:none;transition:border-color 150ms,box-shadow 150ms}.input-group input::placeholder{color:var(--gray-400)}.input-group input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-50)}.input-group button{padding:0.625rem 1.25rem;background:var(--accent);color:var(--white);border:none;border-radius:var(--radius-md);font-size:0.875rem;font-weight:600;font-family:var(--font);cursor:pointer;transition:background 150ms}.input-group button:hover{background:var(--accent-dark)}.input-group button:active{transform:scale(0.98)}.result{margin-top:1.5rem}.asset-card{background:var(--white);border:1px solid var(--gray-200);border-radius:var(--radius-lg);padding:1.5rem;box-shadow:var(--shadow-xs)}.asset-card-header{font-size:1.125rem;font-weight:700;color:var(--gray-900);margin-bottom:1rem}.asset-details{width:100%;border-collapse:collapse}.asset-details td{padding:0.5rem 0;border-bottom:1px solid var(--gray-100);font-size:0.875rem}.asset-details td:first-child{font-weight:500;color:var(--gray-500);width:120px}.status-badge{display:inline-flex;align-items:center;gap:0.375rem;font-size:0.75rem;font-weight:600;text-transform:uppercase;letter-spacing:0.025em}.status-badge::before{content:'';width:6px;height:6px;border-radius:50%}.status-badge.active{color:var(--success)}.status-badge.active::before{background:var(--success)}.status-badge.quarantine{color:var(--error)}.status-badge.quarantine::before{background:var(--error)}.status-badge.lost{color:var(--error)}.status-badge.lost::before{background:var(--error)}.error-msg{background:var(--error-light);color:var(--error);padding:0.75rem 1rem;border-radius:var(--radius-md);border:1px solid #fecdca;font-size:0.875rem}.loading-msg{color:var(--gray-500);padding:0.75rem 0;font-size:0.875rem}.registry{margin-top:0.5rem}.registry h2{font-size:0.875rem;font-weight:600;color:var(--gray-700);margin-bottom:1rem;text-transform:uppercase;letter-spacing:0.04em}.asset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:0.75rem}.asset-tile{background:var(--white);border:1px solid var(--gray-200);border-radius:var(--radius-lg);padding:1rem;cursor:pointer;transition:border-color 150ms,box-shadow 150ms;box-shadow:var(--shadow-xs)}.asset-tile:hover{border-color:var(--accent);box-shadow:var(--shadow-sm)}.asset-tile.quarantine{border-color:#fecdca}.asset-tile.quarantine:hover{border-color:var(--error)}.tile-id{font-size:0.7rem;font-family:'SF Mono','Fira Code',monospace;color:var(--gray-400);font-weight:500;margin-bottom:0.25rem}.tile-name{font-size:0.875rem;font-weight:600;color:var(--gray-800)}.tile-species{font-size:0.75rem;color:var(--gray-500);margin-top:0.125rem}.tile-status{margin-top:0.5rem}footer{text-align:center;padding:1.5rem 1rem;font-size:0.75rem;color:var(--gray-400);border-top:1px solid var(--gray-200)}.hidden{display:none !important}@media(max-width:600px){.asset-grid{grid-template-columns:repeat(2,1fr)}.input-group{flex-direction:column;max-width:none}.header-inner{flex-direction:column;align-items:flex-start;gap:0.25rem}.org{display:none}}
+
+  - path: /opt/petchip/petchip.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=PetChip Registry Flask App
+      After=network.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/petchip
+      ExecStart=/usr/bin/python3 -m gunicorn -b 0.0.0.0:8080 -w 1 --timeout 120 server:app
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # Separate setup script + systemd service approach
+  - path: /opt/petchip/setup-firewall-and-app.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Setup script that runs as a oneshot systemd service
+      # This decouples firewall/app setup from cloud-init
+
+      set -x  # Debug output
+      exec > /var/log/petchip-setup.log 2>&1
+
+      echo "=== PetChip Setup Script Started at $(date) ==="
+
+      # Wait for firewalld to be ready (with timeout)
+      echo "Waiting for firewalld to be ready..."
+      for i in $(seq 1 30); do
+          if timeout 5 firewall-cmd --state >/dev/null 2>&1; then
+              echo "Firewalld is ready after $i attempts"
+              break
+          fi
+          echo "Attempt $i/30: firewalld not ready yet..."
+          sleep 2
+      done
+
+      # Configure firewall with timeouts
+      echo "Configuring firewall..."
+      if timeout 30 firewall-cmd --permanent --add-port=8080/tcp; then
+          echo "Successfully added port 8080"
+      else
+          echo "WARNING: Failed to add port 8080, but continuing..."
+      fi
+
+      if timeout 30 firewall-cmd --reload; then
+          echo "Successfully reloaded firewall"
+      else
+          echo "WARNING: Failed to reload firewall, but continuing..."
+      fi
+
+      # Show final firewall state
+      echo "Final firewall configuration:"
+      timeout 10 firewall-cmd --list-all || echo "Could not list firewall rules"
+
+      # Copy and enable app service
+      echo "Setting up petchip service..."
+      cp /opt/petchip/petchip.service /etc/systemd/system/
+      systemctl daemon-reload
+      systemctl enable petchip
+
+      # Start the app
+      echo "Starting petchip service..."
+      systemctl start petchip
+
+      # Check status
+      sleep 2
+      systemctl status petchip --no-pager
+
+      echo "=== PetChip Setup Script Completed at $(date) ==="
+
+  - path: /etc/systemd/system/petchip-setup.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=PetChip Setup (Firewall + App)
+      After=network.target firewalld.service cloud-init.service
+      Wants=firewalld.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/opt/petchip/setup-firewall-and-app.sh
+      TimeoutStartSec=180
+      RemainOnExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  # Minimal cloud-init, just install dependencies and enable setup service
+  - for i in $(seq 1 30); do nslookup pypi.org >/dev/null 2>&1 && break; echo "Waiting for DNS ($i/30)..."; sleep 10; done
+  - pip3 install flask==2.0.3 requests==2.27.1 gunicorn==20.1.0 Jinja2==3.0.3 Werkzeug==2.0.3 itsdangerous==2.0.1 click==8.0.4 MarkupSafe==2.0.1 oci
+  - systemctl enable firewalld && systemctl start firewalld
+  - systemctl enable petchip-setup.service
+  - systemctl start petchip-setup.service

@@ -1,0 +1,4 @@
+tenancy_ocid            = "ocid1.tenancy.oc1..example"
+parent_compartment_ocid = "ocid1.compartment.oc1..example"
+region                  = "us-phoenix-1"
+ssh_public_key          = "ssh-rsa AAAA..."

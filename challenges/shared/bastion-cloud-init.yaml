@@ -1,0 +1,91 @@
+#cloud-config
+# Don't run a full `dnf upgrade` (slow, and hits every repo). We only need a few
+# base packages, installed resiliently in runcmd below.
+package_update: false
+
+bootcmd:
+  # The OCI regional yum mirror occasionally can't serve some repos (e.g.
+  # ol8_ksplice -> "Curl error 7"). Without this, one flaky repo makes the whole
+  # package install fail, so the bastion ends up with no podman/tools. Skipping
+  # unavailable repos lets the install proceed from the mirrors that do work.
+  - [sh, -c, "sed -i 's/^skip_if_unavailable=.*/skip_if_unavailable=True/' /etc/dnf/dnf.conf 2>/dev/null; grep -q '^skip_if_unavailable=True' /etc/dnf/dnf.conf || echo 'skip_if_unavailable=True' >> /etc/dnf/dnf.conf"]
+
+write_files:
+  - path: /usr/local/bin/polici
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # pOliCI is a script app (main.py), not an importable `polici` module.
+      cd /opt/pOliCI && uv run main.py "$@"
+
+  - path: /etc/profile.d/ociguana.sh
+    permissions: '0644'
+    content: |
+      export PS1="\[\033[1;32m\]ociguana\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ "
+      [ -z "$MOTD_SHOWN" ] && cat /etc/motd && export MOTD_SHOWN=1
+
+  - path: /etc/motd
+    content: |
+
+        OCIguana Attack Shell
+        ---------------------
+        oci        OCI CLI — query resources, policies, vaults       oci --help
+        polici     OCI policy analysis                               polici local
+        curl/jq    HTTP requests + JSON parsing                      curl -s <url> | jq .
+
+  # Entry point for the browser-based attacker shell (invoked over SSH by the
+  # workshop server). Execs into the attacker container if it is running,
+  # otherwise falls back to a login shell on the bastion itself.
+  - path: /usr/local/bin/attacker-shell
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      if command -v podman >/dev/null 2>&1 && sudo podman container exists attacker 2>/dev/null; then
+        exec sudo podman exec -it attacker /bin/bash -l
+      fi
+      exec /bin/bash -l
+
+  # Pulls and starts the attacker-shell container. The image ref is passed via
+  # instance metadata (custom key "attack_image"); if unset, this is a no-op
+  # and attacker-shell falls back to the bastion's own toolset.
+  - path: /usr/local/bin/ociguana-attacker-up
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      IMAGE="$(curl -s -m 5 http://169.254.169.254/opc/v1/instance/metadata/attack_image 2>/dev/null || true)"
+      if [ -z "$IMAGE" ]; then
+        echo "no attack_image in metadata; skipping container startup" >&2
+        exit 0
+      fi
+      for i in $(seq 1 12); do
+        if podman pull "$IMAGE"; then
+          break
+        fi
+        echo "pull attempt $i failed, retrying in 15s..." >&2
+        sleep 15
+      done
+      podman rm -f attacker 2>/dev/null || true
+      podman run -d --name attacker --restart always \
+        --network host --security-opt label=disable \
+        "$IMAGE" sleep infinity
+
+runcmd:
+  # Disable the OCI ksplice repo, whose regional mirror frequently can't be
+  # reached (Curl error 7) and otherwise aborts the whole install. It provides
+  # DNS/network is often not ready when runcmd first fires, so every repo (and
+  # github/pypi) fails to resolve and the whole tool install cascades to failure
+  # (no podman -> no attacker container; no python/git -> no pip/uv/pOliCI). Wait
+  # for name resolution, then retry each network step until it succeeds.
+  - [sh, -c, "for i in $(seq 1 60); do getent hosts github.com >/dev/null 2>&1 && getent hosts yum.eu-frankfurt-1.oci.oraclecloud.com >/dev/null 2>&1 && break; echo \"[ociguana] waiting for DNS ($i)\"; sleep 5; done"]
+  - [sh, -c, "for i in $(seq 1 30); do dnf install -y --disablerepo=ol8_ksplice python39 python39-pip git jq unzip podman && break; echo \"[ociguana] dnf retry $i\"; sleep 10; done"]
+  - [sh, -c, "for i in $(seq 1 20); do pip3.9 install --no-cache-dir git+https://github.com/ElDull/oci-cli.git@instance-principal-from-files && break; echo \"[ociguana] oci-cli retry $i\"; sleep 10; done"]
+  - [sh, -c, "for i in $(seq 1 20); do pip3.9 install --no-cache-dir uv && break; echo \"[ociguana] uv retry $i\"; sleep 10; done"]
+  - [sh, -c, "for i in $(seq 1 20); do git clone https://github.com/ElDull/pOliCI.git /opt/pOliCI && break; echo \"[ociguana] clone retry $i\"; sleep 10; done"]
+  - chown -R opc:opc /opt/pOliCI
+  # Run `uv sync` as opc (not root) so the venv's interpreter lands under
+  # /home/opc, not /root/.local/share/uv (mode 700). Otherwise `polici` (which
+  # does `uv run` as opc) fails to canonicalize .venv/bin/python3 -> permission
+  # denied.
+  - [sh, -c, "for i in $(seq 1 20); do runuser -l opc -c 'cd /opt/pOliCI && uv sync' && break; echo \"[ociguana] uv sync retry $i\"; sleep 10; done"]
+  - /usr/local/bin/ociguana-attacker-up

@@ -1,0 +1,3 @@
+#!/bin/bash
+# pOliCI is a script app (main.py), not an importable `polici` module.
+cd /opt/pOliCI && uv run main.py "$@"

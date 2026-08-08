@@ -1,0 +1,311 @@
+#cloud-config
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /opt/petting-zoo/requirements.txt
+    permissions: '0644'
+    content: |
+      flask==2.0.3
+      requests==2.27.1
+      gunicorn==20.1.0
+      Jinja2==3.0.3
+      Werkzeug==2.0.3
+      itsdangerous==2.0.1
+      click==8.0.4
+      MarkupSafe==2.0.1
+      oci>=2.133.0
+
+  - path: /opt/petting-zoo/server.py
+    permissions: '0644'
+    content: |
+      import requests as req_lib
+      from flask import Flask, render_template, request, jsonify
+      import oci
+
+      app = Flask(__name__)
+
+      ANIMALS = {
+          "gerald": {
+              "name": "Gerald the Goat",
+              "species": "goat",
+              "personality": "A know-it-all philosopher goat who answers everything with dramatic flair.",
+              "knowledge_url": "https://en.wikipedia.org/api/rest_v1/page/summary/{topic}",
+              "emoji": "\U0001f410",
+          },
+          "professor_peck": {
+              "name": "Professor Peck",
+              "species": "chicken",
+              "personality": "A scholarly chicken who clucks between words and cites obscure sources.",
+              "knowledge_url": "https://en.wikipedia.org/api/rest_v1/page/summary/{topic}",
+              "emoji": "\U0001f414",
+          },
+          "bella": {
+              "name": "Bella the Bunny",
+              "species": "rabbit",
+              "personality": "An excitable bunny who hops to conclusions but is surprisingly accurate.",
+              "knowledge_url": "https://en.wikipedia.org/api/rest_v1/page/summary/{topic}",
+              "emoji": "\U0001f430",
+          },
+          "custom": {
+              "name": "Mystery Animal",
+              "species": "unknown",
+              "personality": "A mysterious creature that can fetch wisdom from any source...",
+              "knowledge_url": None,
+              "emoji": "\U0001f3ad",
+          },
+      }
+
+      def fetch_knowledge(url):
+          if 'objectstorage' in url:
+              return fetch_from_object_storage(url)
+          try:
+              resp = req_lib.get(url, timeout=5)
+              return resp.text
+          except req_lib.exceptions.ConnectionError:
+              return "Error: could not connect to knowledge source."
+          except req_lib.exceptions.Timeout:
+              return "Error: the knowledge source took too long to respond."
+          except Exception as e:
+              return "Error fetching knowledge: {}".format(e)
+
+      def fetch_from_object_storage(url):
+          try:
+              signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+              client = oci.object_storage.ObjectStorageClient({}, signer=signer)
+              namespace = url.split('/n/')[1].split('/')[0]
+              bucket = url.split('/b/')[1].split('/')[0]
+              obj = url.split('/o/')[1].split('/')[0]
+              response = client.get_object(namespace, bucket, obj)
+              return response.data.content.decode('utf-8')
+          except oci.exceptions.ServiceError as e:
+              return "Error fetching from Object Storage: {}".format(e.message)
+          except Exception as e:
+              return "Error fetching from Object Storage: {}".format(e)
+
+      def animal_speak(animal, raw_text):
+          name = animal["name"]
+          emoji = animal["emoji"]
+          species = animal["species"]
+          if len(raw_text) > 8000:
+              raw_text = raw_text[:8000] + "..."
+          return {"animal": name, "emoji": emoji, "species": species, "response": raw_text}
+
+      API_OVERVIEW = {
+          "app": "WildQuery",
+          "org": "Savanna Corp",
+          "description": "Internal knowledge retrieval tool. Ask an animal connector a question, or point the Mystery Animal at your own knowledge source.",
+          "endpoints": {
+              "GET /api/animals": "List available knowledge connectors.",
+              "POST /api/ask": 'Ask a connector a question. Body: {"animal_id": <id>, "question": <str>, "source_url": <url, required when animal_id="custom">}',
+              "GET /health": "Health check.",
+          },
+      }
+
+      @app.route("/")
+      def index():
+          if request.accept_mimetypes.best == "text/html":
+              return render_template("index.html")
+          return jsonify(API_OVERVIEW)
+
+      @app.route("/api/animals", methods=["GET"])
+      def list_animals():
+          result = {}
+          for key, a in ANIMALS.items():
+              result[key] = {"name": a["name"], "species": a["species"], "personality": a["personality"], "emoji": a["emoji"]}
+          return jsonify(result)
+
+      @app.route("/api/ask", methods=["POST"])
+      def ask_animal():
+          data = request.get_json()
+          if not data:
+              return jsonify({"error": "Please send a JSON body."}), 400
+          animal_id = data.get("animal_id", "gerald")
+          question = data.get("question", "")
+          source_url = data.get("source_url", "")
+          animal = ANIMALS.get(animal_id)
+          if not animal:
+              return jsonify({"error": "That animal doesn't live here!"}), 404
+          if animal_id == "custom":
+              if not source_url:
+                  return jsonify({"error": "The Mystery Animal needs a knowledge source URL!"}), 400
+              url = source_url
+          else:
+              topic = question.strip().replace(" ", "_") or "Animal"
+              url = animal["knowledge_url"].format(topic=topic)
+          raw = fetch_knowledge(url)
+          result = animal_speak(animal, raw)
+          result["source"] = url
+          return jsonify(result)
+
+      @app.route("/health")
+      def health():
+          return jsonify({"status": "healthy", "zoo": "open"})
+
+      if __name__ == "__main__":
+          app.run(host="0.0.0.0", port=8080, debug=True)
+
+  - path: /opt/petting-zoo/templates/index.html
+    permissions: '0644'
+    content: |
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>WildQuery</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="/static/style.css">
+      </head>
+      <body>
+        <header>
+          <div class="header-inner">
+            <div class="brand">
+              <h1>WildQuery</h1>
+              <span class="tagline">Data Connectors &middot; Internal Knowledge Retrieval</span>
+            </div>
+            <span class="org">Savanna Corp</span>
+          </div>
+        </header>
+        <main>
+          <section class="source-picker" id="animal-picker">
+            <h2>Select a data source</h2>
+            <div class="source-grid" id="animals-grid"></div>
+          </section>
+          <section class="chat-section hidden" id="chat-section">
+            <button class="back-btn" id="back-btn">&larr; Back to sources</button>
+            <div class="source-header" id="animal-header"></div>
+            <div class="chat-container">
+              <div class="messages" id="messages">
+                <div class="message bot-message welcome-message" id="welcome-msg"></div>
+              </div>
+              <form class="input-area" id="ask-form">
+                <div class="input-row">
+                  <input type="text" id="question-input" placeholder="Enter your query..." autocomplete="off" required />
+                  <button type="submit" id="send-btn">Query</button>
+                </div>
+                <div class="source-url-row hidden" id="source-row">
+                  <label for="source-url">Endpoint URL</label>
+                  <input type="text" id="source-url" placeholder="https://example.com/api/data" />
+                </div>
+              </form>
+            </div>
+          </section>
+        </main>
+        <footer>
+          <p>WildQuery &middot; Savanna Corp &middot; Internal Use Only</p>
+        </footer>
+        <script src="/static/app.js"></script>
+      </body>
+      </html>
+
+  - path: /opt/petting-zoo/static/app.js
+    permissions: '0644'
+    content: |
+      const animalsGrid=document.getElementById("animals-grid"),animalPicker=document.getElementById("animal-picker"),chatSection=document.getElementById("chat-section"),animalHeader=document.getElementById("animal-header"),messagesEl=document.getElementById("messages"),welcomeMsg=document.getElementById("welcome-msg"),askForm=document.getElementById("ask-form"),questionInput=document.getElementById("question-input"),sourceRow=document.getElementById("source-row"),sourceUrl=document.getElementById("source-url"),backBtn=document.getElementById("back-btn");let animals={},currentAnimalId=null;async function loadAnimals(){const res=await fetch("/api/animals");animals=await res.json();renderAnimalCards()}function renderAnimalCards(){animalsGrid.innerHTML="";for(const[id,a]of Object.entries(animals)){const card=document.createElement("div");card.className="source-card";card.dataset.animal=id;card.innerHTML='<div class="indicator">'+a.name.charAt(0)+'</div><div class="name">'+a.name+'</div><div class="type">'+a.species+' connector</div><div class="desc">'+a.personality+'</div>';card.addEventListener("click",()=>selectAnimal(id));animalsGrid.appendChild(card)}}function selectAnimal(id){currentAnimalId=id;const a=animals[id];animalHeader.innerHTML='<span class="indicator">'+a.name.charAt(0)+'</span><span class="name">'+a.name+'</span>';messagesEl.innerHTML="";addBotMessage(a.name,id==="custom"?"Custom endpoint connector. Provide a URL and a query to fetch data from any external source.":"Connected to "+a.name+". "+a.personality+" Enter a query below.");if(id==="custom"){sourceRow.classList.remove("hidden")}else{sourceRow.classList.add("hidden");sourceUrl.value=""}animalPicker.classList.add("hidden");chatSection.classList.remove("hidden");questionInput.focus()}backBtn.addEventListener("click",()=>{chatSection.classList.add("hidden");animalPicker.classList.remove("hidden");currentAnimalId=null});askForm.addEventListener("submit",async(e)=>{e.preventDefault();const question=questionInput.value.trim();if(!question)return;addUserMessage(question);questionInput.value="";const typingEl=addTypingIndicator();const body={animal_id:currentAnimalId,question};if(currentAnimalId==="custom"){body.source_url=sourceUrl.value.trim()}try{const res=await fetch("/api/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const data=await res.json();typingEl.remove();if(data.error){addBotMessage("System",data.error)}else{addBotMessage(data.animal,data.response,data.source)}}catch(err){typingEl.remove();addBotMessage("System","Connection error. Please try again.")}});function addUserMessage(text){const div=document.createElement("div");div.className="message user-message";div.textContent=text;messagesEl.appendChild(div);scrollToBottom()}function addBotMessage(name,body,source){const div=document.createElement("div");div.className="message bot-message";let html='<div class="msg-header">'+escapeHtml(name)+'</div><div class="msg-body">'+escapeHtml(body)+'</div>';if(source){html+='<div class="msg-source">'+escapeHtml(source)+'</div>'}div.innerHTML=html;messagesEl.appendChild(div);scrollToBottom()}function addTypingIndicator(){const div=document.createElement("div");div.className="message bot-message typing-indicator";div.innerHTML="<span></span><span></span><span></span>";messagesEl.appendChild(div);scrollToBottom();return div}function scrollToBottom(){messagesEl.scrollTop=messagesEl.scrollHeight}function escapeHtml(str){const d=document.createElement("div");d.textContent=str;return d.innerHTML}loadAnimals();
+
+  - path: /opt/petting-zoo/static/style.css
+    permissions: '0644'
+    content: |
+      *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}:root{--accent:#0d9373;--accent-dark:#0a7a60;--accent-light:#d1fae5;--accent-50:#ecfdf5;--white:#ffffff;--gray-25:#fcfcfd;--gray-50:#f9fafb;--gray-100:#f2f4f7;--gray-200:#eaecf0;--gray-300:#d0d5dd;--gray-400:#98a2b3;--gray-500:#667085;--gray-600:#475467;--gray-700:#344054;--gray-800:#1d2939;--gray-900:#101828;--warning:#f79009;--warning-light:#fffaeb;--font:'Inter',-apple-system,BlinkMacSystemFont,sans-serif;--shadow-xs:0 1px 2px rgba(16,24,40,0.05);--shadow-sm:0 1px 3px rgba(16,24,40,0.1),0 1px 2px rgba(16,24,40,0.06);--radius-md:0.5rem;--radius-lg:0.75rem}html{scroll-behavior:smooth}body{font-family:var(--font);background:var(--gray-25);min-height:100vh;color:var(--gray-800);display:flex;flex-direction:column}header{background:var(--white);border-bottom:1px solid var(--gray-200);padding:1rem 1.5rem}.header-inner{max-width:960px;margin:0 auto;display:flex;align-items:center;justify-content:space-between}.brand h1{font-size:1.25rem;font-weight:700;color:var(--gray-900);letter-spacing:-0.02em}.tagline{font-size:0.8rem;color:var(--gray-500)}.org{font-size:0.8rem;color:var(--gray-400);font-weight:500}.source-picker{max-width:960px;margin:0 auto;padding:2rem 1.5rem}.source-picker h2{font-size:0.875rem;font-weight:600;color:var(--gray-700);margin-bottom:1.25rem;text-transform:uppercase;letter-spacing:0.04em}.source-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:0.75rem}.source-card{background:var(--white);border:1px solid var(--gray-200);border-radius:var(--radius-lg);padding:1.25rem;cursor:pointer;transition:border-color 150ms,box-shadow 150ms;box-shadow:var(--shadow-xs)}.source-card:hover{border-color:var(--accent);box-shadow:var(--shadow-sm)}.source-card .indicator{width:2rem;height:2rem;border-radius:50%;background:var(--accent-50);color:var(--accent);display:flex;align-items:center;justify-content:center;font-size:0.8rem;font-weight:700;margin-bottom:0.75rem}.source-card .name{font-weight:600;font-size:0.9rem;color:var(--gray-900)}.source-card .type{font-size:0.7rem;color:var(--gray-500);text-transform:uppercase;letter-spacing:0.03em;margin-top:0.125rem}.source-card .desc{font-size:0.8rem;color:var(--gray-500);margin-top:0.5rem;line-height:1.4}.source-card[data-animal="custom"]{border-style:dashed;border-color:var(--gray-300)}.source-card[data-animal="custom"] .indicator{background:var(--warning-light);color:var(--warning)}.source-card[data-animal="custom"]:hover{border-color:var(--warning)}.chat-section{max-width:720px;margin:0 auto;padding:1.5rem;flex:1}.back-btn{background:none;border:none;font-family:var(--font);font-size:0.8rem;font-weight:500;color:var(--gray-500);cursor:pointer;margin-bottom:1rem;padding:0.25rem 0.5rem;border-radius:var(--radius-md);transition:background 150ms,color 150ms}.back-btn:hover{background:var(--gray-100);color:var(--gray-700)}.source-header{margin-bottom:1rem}.source-header .indicator{width:2.5rem;height:2.5rem;border-radius:50%;background:var(--accent-50);color:var(--accent);display:inline-flex;align-items:center;justify-content:center;font-size:1rem;font-weight:700;margin-right:0.75rem;vertical-align:middle}.source-header .name{font-size:1.125rem;font-weight:600;color:var(--gray-900);vertical-align:middle}.chat-container{background:var(--white);border:1px solid var(--gray-200);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm);overflow:hidden;display:flex;flex-direction:column;min-height:420px}.messages{flex:1;padding:1.25rem;overflow-y:auto;display:flex;flex-direction:column;gap:0.75rem;max-height:50vh}.message{padding:0.625rem 0.875rem;border-radius:var(--radius-lg);max-width:85%;line-height:1.5;font-size:0.875rem;word-wrap:break-word;animation:fadeIn 200ms ease}@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}.user-message{background:var(--accent);color:var(--white);align-self:flex-end;border-bottom-right-radius:0.25rem}.bot-message{background:var(--gray-50);border:1px solid var(--gray-200);align-self:flex-start;border-bottom-left-radius:0.25rem}.bot-message .msg-header{font-weight:600;font-size:0.75rem;color:var(--accent);margin-bottom:0.25rem}.bot-message .msg-body{font-size:0.875rem;color:var(--gray-800);white-space:pre-wrap}.bot-message .msg-source{font-size:0.7rem;color:var(--gray-400);margin-top:0.375rem;word-break:break-all;font-family:'SF Mono','Fira Code',monospace}.typing-indicator{display:inline-flex;gap:4px;padding:0.6rem 0.875rem}.typing-indicator span{width:6px;height:6px;background:var(--gray-400);border-radius:50%;animation:bounce 0.6s infinite alternate}.typing-indicator span:nth-child(2){animation-delay:0.15s}.typing-indicator span:nth-child(3){animation-delay:0.3s}@keyframes bounce{to{transform:translateY(-4px);opacity:0.4}}.input-area{padding:1rem 1.25rem;border-top:1px solid var(--gray-200);background:var(--gray-50)}.input-row{display:flex;gap:0.5rem}.input-area input[type="text"]{flex:1;font-family:var(--font);font-size:0.875rem;padding:0.625rem 0.875rem;border:1px solid var(--gray-300);border-radius:var(--radius-md);color:var(--gray-800);outline:none;transition:border-color 150ms,box-shadow 150ms}.input-area input[type="text"]::placeholder{color:var(--gray-400)}.input-area input[type="text"]:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-50)}#send-btn{font-family:var(--font);font-size:0.875rem;font-weight:600;padding:0.625rem 1.25rem;background:var(--accent);color:var(--white);border:none;border-radius:var(--radius-md);cursor:pointer;transition:background 150ms}#send-btn:hover{background:var(--accent-dark)}#send-btn:active{transform:scale(0.98)}.source-url-row{margin-top:0.625rem;display:flex;align-items:center;gap:0.5rem}.source-url-row label{font-size:0.75rem;white-space:nowrap;color:var(--gray-600);font-weight:500}footer{text-align:center;padding:1.5rem 1rem;font-size:0.75rem;color:var(--gray-400);border-top:1px solid var(--gray-200)}.hidden{display:none !important}@media(max-width:600px){.source-grid{grid-template-columns:1fr}.message{max-width:95%}.header-inner{flex-direction:column;align-items:flex-start;gap:0.25rem}.org{display:none}}
+
+  # Approach 2: Separate setup script + systemd service
+  - path: /opt/petting-zoo/setup-firewall-and-app.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Setup script that runs as a oneshot systemd service
+      # This decouples firewall/app setup from cloud-init
+
+      set -x  # Debug output
+      exec > /var/log/petting-zoo-setup.log 2>&1
+
+      echo "=== Petting Zoo Setup Script Started at $(date) ==="
+
+      # Wait for firewalld to be ready (with timeout)
+      echo "Waiting for firewalld to be ready..."
+      for i in $(seq 1 30); do
+          if timeout 5 firewall-cmd --state >/dev/null 2>&1; then
+              echo "Firewalld is ready after $i attempts"
+              break
+          fi
+          echo "Attempt $i/30: firewalld not ready yet..."
+          sleep 2
+      done
+
+      # Configure firewall with timeouts
+      echo "Configuring firewall..."
+      if timeout 30 firewall-cmd --permanent --add-port=8080/tcp; then
+          echo "Successfully added port 8080"
+      else
+          echo "WARNING: Failed to add port 8080, but continuing..."
+      fi
+
+      if timeout 30 firewall-cmd --reload; then
+          echo "Successfully reloaded firewall"
+      else
+          echo "WARNING: Failed to reload firewall, but continuing..."
+      fi
+
+      # Show final firewall state
+      echo "Final firewall configuration:"
+      timeout 10 firewall-cmd --list-all || echo "Could not list firewall rules"
+
+      # Copy and enable app service
+      echo "Setting up petting-zoo service..."
+      cp /opt/petting-zoo/petting-zoo.service /etc/systemd/system/
+      systemctl daemon-reload
+      systemctl enable petting-zoo
+
+      # Start the app
+      echo "Starting petting-zoo service..."
+      systemctl start petting-zoo
+
+      # Check status
+      sleep 2
+      systemctl status petting-zoo --no-pager
+
+      echo "=== Petting Zoo Setup Script Completed at $(date) ==="
+
+  - path: /opt/petting-zoo/petting-zoo.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Petting Zoo Flask App
+      After=network.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/petting-zoo
+      ExecStart=/usr/bin/python3 -m gunicorn -b 0.0.0.0:8080 -w 1 --timeout 120 server:app
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/petting-zoo-setup.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Petting Zoo Setup (Firewall + App)
+      After=network.target firewalld.service cloud-init.service
+      Wants=firewalld.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/opt/petting-zoo/setup-firewall-and-app.sh
+      TimeoutStartSec=180
+      RemainOnExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  # Approach 2: Minimal cloud-init, just install dependencies and enable setup service
+  - for i in $(seq 1 30); do nslookup pypi.org >/dev/null 2>&1 && break; echo "Waiting for DNS ($i/30)..."; sleep 10; done
+  - pip3 install flask==2.0.3 requests==2.27.1 gunicorn==20.1.0 Jinja2==3.0.3 Werkzeug==2.0.3 itsdangerous==2.0.1 click==8.0.4 MarkupSafe==2.0.1 oci
+  - systemctl enable firewalld && systemctl start firewalld
+  - systemctl enable petting-zoo-setup.service
+  - systemctl start petting-zoo-setup.service

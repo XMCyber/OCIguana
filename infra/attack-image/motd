@@ -1,0 +1,7 @@
+
+  OCIguana Attack Shell
+  ─────────────────────
+  oci        OCI CLI — query resources, policies, vaults       oci --help
+  polici     OCI policy analysis                               polici local
+  curl/jq    HTTP requests + JSON parsing                      curl -s <url> | jq .
+

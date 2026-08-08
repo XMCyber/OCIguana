@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Habitat Registry</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <h1>Habitat Registry</h1>
+        <span class="tagline">Asset Tracking & Classification</span>
+      </div>
+      <span class="org">Savanna Corp</span>
+    </div>
+  </header>
+  <main>
+    <section class="lookup-section">
+      <form id="lookup-form">
+        <div class="input-group">
+          <input type="text" id="animal-input" placeholder="Search by asset ID (e.g. ZA-001)" autocomplete="off" />
+          <button type="submit">Look up</button>
+        </div>
+      </form>
+      <div id="result" class="result hidden"></div>
+    </section>
+    <section class="registry">
+      <h2>Registered Assets</h2>
+      <div id="animal-list" class="asset-grid"></div>
+    </section>
+  </main>
+  <footer>
+    <p>Habitat Registry &middot; Savanna Corp &middot; Internal Use Only</p>
+  </footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>

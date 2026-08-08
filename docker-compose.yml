@@ -1,0 +1,17 @@
+services:
+  workshop:
+    build: .
+    ports:
+      - "9000:9000"
+    volumes:
+      - ~/.oci:/root/.oci:ro
+      - workshop-state:/app/workshop/state
+      - ociguana-config:/app/config
+    environment:
+      - OCIGUANA_LOCAL=1
+    stdin_open: true
+    tty: true
+
+volumes:
+  workshop-state:
+  ociguana-config:

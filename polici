@@ -1,0 +1,2 @@
+#!/bin/bash
+cd /opt/pOliCI && uv run main.py "$@"
